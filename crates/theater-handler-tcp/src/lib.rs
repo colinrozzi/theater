@@ -25,6 +25,15 @@
 //!
 //! This matches Erlang/OTP's `{active, true/false/once}` socket options.
 //!
+//! `"active-tls"` is `"active"` for a server that upgrades to TLS at once (the
+//! client speaks first): the upgrade is queued before the read loop starts, so
+//! its first act is the handshake, bounded by the handshake timeout. Setting
+//! `"active"` and then calling `upgrade-to-tls-server` from the same handler
+//! races the loop's first read, which can take the client's ClientHello as
+//! plain bytes; upgrading while passive handshakes inline, with no deadline,
+//! inside the handler. An upgrade requested from `on-data` is safe in active
+//! mode: the loop reads nothing more until `on-data` returns.
+//!
 //! ## TLS Support
 //!
 //! TLS can be enabled via manifest configuration:
@@ -1407,6 +1416,7 @@ impl Handler for TcpHandler {
         let aid_set_active = actor_id_for_closures;
         let actor_handle_for_set_active = self.actor_handle.clone();
         let cancel_token_for_set_active = self.cancellation_token.clone();
+        let tls_for_set_active = self.tls_context.clone();
 
         let st_transfer = state.clone();
         let aid_transfer = actor_id_for_closures;
@@ -1735,7 +1745,15 @@ impl Handler for TcpHandler {
         );
         // ----------------------------------------------------------------
         // set-active(connection-id: string, mode: string) -> result<_, string>
-        // Set data mode: "passive", "active", or "once"
+        // Set data mode: "passive", "active", "once", or "active-tls".
+        //
+        // "active-tls" is "active" with a server TLS upgrade queued before the
+        // read loop starts, so its first act is the handshake. Activating, then
+        // calling upgrade-to-tls-server, races: the read loop can read the
+        // client's ClientHello as plain bytes before the upgrade is queued (the
+        // client speaks first, so it is often already buffered). An upgrade
+        // requested from on-data is safe either way: the loop reads nothing
+        // more until on-data returns.
         // ----------------------------------------------------------------
         imports.define(
             "theater:simple/tcp",
@@ -1745,6 +1763,7 @@ impl Handler for TcpHandler {
                     let actor_id = aid_set_active;
                     let actor_handle_arc = actor_handle_for_set_active.clone();
                     let cancel_token = cancel_token_for_set_active.clone();
+                    let tls_ctx = tls_for_set_active.clone();
                     async move {
                         let _ph = PhaseLog::new("tcp.set_active");
                         let (conn_id_str, mode_str) = parse_two_strings(&input)?;
@@ -1752,14 +1771,27 @@ impl Handler for TcpHandler {
 
                         let new_mode = match mode_str.as_str() {
                             "passive" => DataMode::Passive,
-                            "active" => DataMode::Active,
+                            "active" | "active-tls" => DataMode::Active,
                             "once" => DataMode::Once,
                             _ => {
                                 return Err(Value::String(format!(
-                                    "Invalid mode '{}': expected 'passive', 'active', or 'once'",
+                                    "Invalid mode '{}': expected 'passive', 'active', 'active-tls', or 'once'",
                                     mode_str
                                 )));
                             }
+                        };
+                        // "active-tls": the server acceptor, checked before anything changes
+                        let tls_first = if mode_str == "active-tls" {
+                            match tls_ctx.as_ref().as_ref().and_then(|c| c.server_acceptor.clone()) {
+                                Some(a) => Some(a),
+                                None => {
+                                    return Err(Value::String(
+                                        "server_tls not configured on this handler".into(),
+                                    ))
+                                }
+                            }
+                        } else {
+                            None
                         };
 
                         let mut connections = st.connections.lock().await;
@@ -1782,12 +1814,24 @@ impl Handler for TcpHandler {
                         }
 
                         let old_mode = entry.data_mode;
+                        if tls_first.is_some() && old_mode != DataMode::Passive {
+                            return Err(Value::String(format!(
+                                "Connection {} must be passive for active-tls",
+                                conn_id_str
+                            )));
+                        }
 
                         // Handle mode transitions
                         match (old_mode, new_mode) {
                             (DataMode::Passive, DataMode::Active | DataMode::Once) => {
                                 // Transitioning to active/once mode - split stream and spawn reader
                                 let mut stream_guard = entry.stream.lock().await;
+                                if tls_first.is_some() && stream_guard.is_tls() != Some(false) {
+                                    return Err(Value::String(format!(
+                                        "Connection {} is already TLS or closed",
+                                        conn_id_str
+                                    )));
+                                }
                                 let stream = std::mem::replace(&mut *stream_guard, StreamState::Closed);
                                 let full_stream = match stream {
                                     StreamState::Full(s) => s,
@@ -1824,22 +1868,17 @@ impl Handler for TcpHandler {
                                 };
 
                                 // Spawn background read task with cancellation support
-                                let conn_id_for_task = conn_id;
-                                let st_for_task = st.clone();
-                                let is_once = new_mode == DataMode::Once;
-                                let cancel_token_for_task = cancel_token.clone();
-
-                                tokio::spawn(async move {
-                                    tcp_read_loop(
-                                        conn_id_for_task,
-                                        read_half,
-                                        actor_handle,
-                                        st_for_task,
-                                        is_once,
-                                        cancel_token_for_task,
-                                    )
-                                    .await;
-                                });
+                                // (and, for active-tls, its upgrade queued first)
+                                spawn_read_loop(
+                                    conn_id,
+                                    read_half,
+                                    actor_handle,
+                                    st.clone(),
+                                    new_mode == DataMode::Once,
+                                    cancel_token.clone(),
+                                    tls_first,
+                                )
+                                .await;
 
                                 info!(
                                     "tcp conn={} set to {} mode, read loop spawned",
@@ -2696,6 +2735,37 @@ async fn upgrade_active_to_tls(
     let (read, write) = UnifiedStream::ServerTls(tls).into_split();
     *stream.lock().await = StreamState::WriteOnly(write);
     Ok(read)
+}
+
+/// Start a connection's read loop (active or once mode). With `tls_first`, a
+/// server TLS upgrade is queued before the loop is spawned, so the loop's first
+/// act is the handshake and no byte is read as plain text: set-active's
+/// "active-tls". Queuing it after the loop has started (upgrade-to-tls-server
+/// from the same handler) races the loop's first read.
+async fn spawn_read_loop(
+    conn_id: u64,
+    read_half: UnifiedReadHalf,
+    actor_handle: ActorHandle,
+    shared_state: Arc<SharedTcpState>,
+    is_once: bool,
+    cancel_token: CancellationToken,
+    tls_first: Option<tokio_rustls::TlsAcceptor>,
+) {
+    if let Some(acceptor) = tls_first {
+        shared_state
+            .tls_upgrades
+            .lock()
+            .await
+            .insert(conn_id, acceptor);
+    }
+    tokio::spawn(tcp_read_loop(
+        conn_id,
+        read_half,
+        actor_handle,
+        shared_state,
+        is_once,
+        cancel_token,
+    ));
 }
 
 async fn tcp_read_loop(
@@ -3956,6 +4026,7 @@ mod tls_upgrade_tests {
     use super::*;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
     use std::time::Duration;
+    use theater::actor::types::ActorOperation;
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
@@ -4014,6 +4085,153 @@ mod tls_upgrade_tests {
             w.flush().await.unwrap();
         }
         assert_eq!(&client.await.unwrap(), b"pong");
+    }
+
+    /// A connection in the shared map as set-active leaves it (active, write
+    /// half parked), its read half, and a mock actor that reports the first
+    /// on-data's bytes. The TLS client has already connected and written
+    /// "hello\n" before any of this, so its ClientHello is waiting in the socket,
+    /// as it is for a gate whose client speaks first.
+    async fn buffered_hello() -> (
+        Arc<SharedTcpState>,
+        u64,
+        UnifiedReadHalf,
+        ActorHandle,
+        tokio::sync::oneshot::Receiver<Vec<u8>>,
+        tokio_rustls::TlsAcceptor,
+    ) {
+        let (acceptor, connector) = tls_pair();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let name = ServerName::try_from("localhost").unwrap();
+            if let Ok(mut tls) = connector.connect(name, tcp).await {
+                let _ = tls.write_all(b"hello\n").await;
+                let _ = tls.flush().await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+        let (sock, peer_addr) = listener.accept().await.unwrap();
+        // let the ClientHello arrive before the loop exists
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let st = Arc::new(SharedTcpState::new(None, None));
+        let conn_id = st.next_id();
+        let (read, write) = UnifiedStream::Plain(sock).into_split();
+        st.connections.lock().await.insert(
+            conn_id,
+            ConnectionEntry {
+                stream: Arc::new(Mutex::new(StreamState::WriteOnly(write))),
+                peer_addr,
+                origin: ConnOrigin::Accepted("127.0.0.1:0".into()),
+                owner: TheaterId::generate(),
+                state: ConnectionState::Active,
+                data_mode: DataMode::Active,
+            },
+        );
+        let (op_tx, mut op_rx) = tokio::sync::mpsc::channel::<ActorOperation>(4);
+        let (info_tx, _info_rx) = tokio::sync::mpsc::channel(4);
+        let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::channel(4);
+        let handle = ActorHandle::new(op_tx, info_tx, ctrl_tx);
+        let (got_tx, got_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut got_tx = Some(got_tx);
+            while let Some(ActorOperation::CallFunctionPack {
+                name,
+                params,
+                response_tx,
+            }) = op_rx.recv().await
+            {
+                if name == "theater:simple/tcp-client.on-data" {
+                    if let Ok(Value::Tuple(v)) = theater::pack_bridge::decode_value(&params) {
+                        // a list<u8> decodes as Bytes; take a List of U8 too
+                        let bytes: Option<Vec<u8>> = match v.get(1) {
+                            Some(Value::Bytes(b)) => Some(b.clone()),
+                            Some(Value::List { items, .. }) => Some(
+                                items
+                                    .iter()
+                                    .filter_map(
+                                        |x| if let Value::U8(b) = x { Some(*b) } else { None },
+                                    )
+                                    .collect(),
+                            ),
+                            _ => None,
+                        };
+                        if let (Some(bytes), Some(tx)) = (bytes, got_tx.take()) {
+                            let _ = tx.send(bytes);
+                        }
+                    }
+                }
+                let _ = response_tx.send(Ok(vec![]));
+            }
+        });
+        (st, conn_id, read, handle, got_rx, acceptor)
+    }
+
+    /// set-active's "active-tls" (0270): the upgrade is queued before the loop
+    /// starts, so a ClientHello already in the socket goes to the handshake and
+    /// the actor's first on-data is the decrypted "hello\n".
+    #[tokio::test]
+    async fn active_tls_handshakes_before_the_first_read() {
+        let (st, conn_id, read, handle, got, acceptor) = buffered_hello().await;
+        spawn_read_loop(
+            conn_id,
+            read,
+            handle,
+            st.clone(),
+            false,
+            CancellationToken::new(),
+            Some(acceptor),
+        )
+        .await;
+        let first = tokio::time::timeout(Duration::from_secs(5), got)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            first, b"hello\n",
+            "the first on-data should be the decrypted hello"
+        );
+        let stream = st
+            .connections
+            .lock()
+            .await
+            .get(&conn_id)
+            .map(|e| e.stream.clone())
+            .unwrap();
+        assert_eq!(stream.lock().await.is_tls(), Some(true));
+    }
+
+    /// The race "active-tls" closes: activating, then queuing the upgrade (what
+    /// a handler that calls set-active "active" and then upgrade-to-tls-server
+    /// does) lets the loop read the waiting ClientHello as plain bytes, a TLS
+    /// handshake record (0x16), before the upgrade is there to see.
+    #[tokio::test]
+    async fn queuing_the_upgrade_after_activating_reads_the_hello_as_plain() {
+        let (st, conn_id, read, handle, got, acceptor) = buffered_hello().await;
+        spawn_read_loop(
+            conn_id,
+            read,
+            handle,
+            st.clone(),
+            false,
+            CancellationToken::new(),
+            None,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        st.tls_upgrades.lock().await.insert(conn_id, acceptor);
+        st.tls_upgrades_changed
+            .send_modify(|n| *n = n.wrapping_add(1));
+        let first = tokio::time::timeout(Duration::from_secs(5), got)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            first.first(),
+            Some(&0x16),
+            "the ClientHello, read as plain bytes"
+        );
     }
 
     #[tokio::test]
