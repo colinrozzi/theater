@@ -926,6 +926,31 @@ impl ActorRuntime {
                         }
                     }
                     Err(actor_error) => {
+                        // A call to an export the actor doesn't have is the caller's
+                        // mistake, not the actor's failure: it fails at lookup, before any
+                        // guest code runs, so answer it with FunctionNotFound and leave the
+                        // actor running (0278: a request to an actor without
+                        // handle-request stopped the callee, so any caller could stop any
+                        // actor). Checked only here, on the error path: has_export parses
+                        // the module's metadata.
+                        if let Some((interface, function)) = name.rsplit_once('.') {
+                            if let Ok(false) = actor_instance.has_export(interface, function).await
+                            {
+                                info!(
+                                    "No export '{}': answering the caller; the actor keeps running",
+                                    name
+                                );
+                                if let Err(e) = response_tx
+                                    .send(Err(ActorError::FunctionNotFound(name.clone())))
+                                {
+                                    error!(
+                                        "Failed to send function-not-found response for '{}': {:?}",
+                                        name, e
+                                    );
+                                }
+                                return;
+                            }
+                        }
                         let _ = theater_tx.send(TheaterCommand::ActorError {
                             actor_id: actor_instance.id(),
                             error: actor_error.clone(),

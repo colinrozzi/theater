@@ -140,7 +140,7 @@ async fn message_server_client_request_roundtrips_through_handler() {
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     // ---- route a real Request through the message-server handler ----
-    let (resp_tx, resp_rx) = oneshot::channel::<Vec<u8>>();
+    let (resp_tx, resp_rx) = oneshot::channel::<Result<Vec<u8>, String>>();
     let (ack_tx, ack_rx) = oneshot::channel();
     router
         .route_message(MessageCommand::SendMessage {
@@ -164,8 +164,93 @@ async fn message_server_client_request_roundtrips_through_handler() {
     // the handler's parse_request_response unwraps it to exactly these bytes.
     assert_eq!(
         response,
-        b"response:ping".to_vec(),
+        Ok(b"response:ping".to_vec()),
         "the routed request must round-trip through handle-request + the no-state \
          response parser"
     );
+}
+
+/// 0278: a call to an export the actor doesn't have answers the caller with
+/// FunctionNotFound and leaves the actor running: before, it stopped the callee
+/// ("no export named …"), so any caller could stop any actor by asking for an
+/// export it lacks (a request to an actor without handle-request, for one).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_to_a_missing_export_errors_and_the_actor_keeps_running() {
+    let _ = tracing_subscriber::fmt().with_env_filter("warn").try_init();
+
+    let router = MessageRouter::new();
+    let theater_tx = start_runtime(router.clone());
+    let wasm_bytes =
+        std::fs::read(wasm_path()).expect("read state-client-test wasm (see the test above)");
+    let (setup_tx, setup_rx) = oneshot::channel();
+    theater_tx
+        .send(TheaterCommand::SetupActor {
+            wasm_bytes,
+            name: Some("state-client-test".to_string()),
+            manifest: Some(manifest("state-client-test")),
+            init_state: default_init_state(),
+            response_tx: setup_tx,
+            subscription_tx: None,
+            parent_id: None,
+        })
+        .expect("send SetupActor");
+    let actor_id = timeout(Duration::from_secs(10), setup_rx)
+        .await
+        .expect("setup timeout")
+        .expect("setup channel")
+        .expect("setup ok");
+    let (h_tx, h_rx) = oneshot::channel();
+    theater_tx
+        .send(TheaterCommand::GetActorHandle {
+            actor_id: actor_id.clone(),
+            response_tx: h_tx,
+        })
+        .expect("send GetActorHandle");
+    let handle = timeout(Duration::from_secs(5), h_rx)
+        .await
+        .expect("handle timeout")
+        .expect("handle channel")
+        .expect("handle present");
+    handle
+        .call_function(
+            "theater:simple/actor.init".to_string(),
+            Value::Tuple(vec![]),
+        )
+        .await
+        .expect("init call");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // a function the actor doesn't export: the caller gets FunctionNotFound
+    let missing = handle
+        .call_function(
+            "theater:simple/message-server-client.no-such-export".to_string(),
+            Value::Tuple(vec![]),
+        )
+        .await;
+    assert!(
+        matches!(missing, Err(theater::actor::types::ActorError::FunctionNotFound(ref n)) if n.ends_with("no-such-export")),
+        "a missing export must answer the caller with FunctionNotFound, got {:?}",
+        missing
+    );
+
+    // and the actor is still running: a real request round-trips
+    let (resp_tx, resp_rx) = oneshot::channel::<Result<Vec<u8>, String>>();
+    let (ack_tx, ack_rx) = oneshot::channel();
+    router
+        .route_message(MessageCommand::SendMessage {
+            target_id: actor_id.clone(),
+            message: ActorMessage::Request(ActorRequest {
+                response_tx: resp_tx,
+                data: b"still here".to_vec(),
+            }),
+            response_tx: ack_tx,
+        })
+        .await
+        .expect("route request");
+    let _ = timeout(Duration::from_secs(5), ack_rx).await;
+    let response = timeout(Duration::from_secs(5), resp_rx)
+        .await
+        .expect("response timeout: the actor stopped after the missing export")
+        .expect("response channel");
+    assert_eq!(response, Ok(b"response:still here".to_vec()));
 }

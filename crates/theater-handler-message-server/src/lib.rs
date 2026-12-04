@@ -665,18 +665,13 @@ impl MessageServerHandler {
                 {
                     Ok(result) => {
                         // Return is result<option<list<u8>>, string> (no-state).
-                        // Extract the optional response.
-                        if let Some(response_data) = parse_request_response(&result) {
-                            let _ = response_tx.send(response_data);
-                        } else {
-                            tracing::warn!("Failed to parse handle-request response: {:?}", result);
-                            // Send empty response to prevent channel close
-                            let _ = response_tx.send(vec![]);
-                        }
+                        let _ = response_tx.send(request_outcome(&result));
                     }
                     Err(e) => {
-                        tracing::error!("handle-request call failed: {:?}", e);
-                        let _ = response_tx.send(vec![]);
+                        // e.g. the actor has no handle-request export (FunctionNotFound):
+                        // the requester gets the reason, and the actor keeps running (0278)
+                        tracing::warn!("handle-request call failed: {:?}", e);
+                        let _ = response_tx.send(Err(e.to_string()));
                     }
                 }
             }
@@ -1132,10 +1127,11 @@ impl Handler for MessageServerHandler {
 
                     match cmd_response_rx.await {
                         Ok(Ok(())) => match response_rx.await {
-                            Ok(response) => Ok(Value::List {
+                            Ok(Ok(response)) => Ok(Value::List {
                                 elem_type: ValueType::U8,
                                 items: response.into_iter().map(Value::U8).collect(),
                             }),
+                            Ok(Err(why)) => Err(Value::String(why)),
                             Err(e) => Err(Value::String(e.to_string())),
                         },
                         Ok(Err(e)) => Err(Value::String(e.to_string())),
@@ -1372,6 +1368,18 @@ fn bytes_to_value(data: Vec<u8>) -> Value {
 /// the decoded Value is `Result(Ok(<option<list<u8>>>))`, i.e. the ok payload is
 /// the response option directly (no state slot, no response-tuple wrapper). An
 /// `Err` (or any unexpected shape) yields `None`.
+/// handle-request's result<option<list<u8>>, string> as the requester's answer:
+/// ok(some(bytes)) is the bytes, ok(none) is no bytes, err(e) is e.
+fn request_outcome(value: &Value) -> Result<Vec<u8>, String> {
+    match value {
+        Value::Result { value: Err(e), .. } => Err(match e.as_ref() {
+            Value::String(s) => s.clone(),
+            other => format!("{:?}", other),
+        }),
+        _ => Ok(parse_request_response(value).unwrap_or_default()),
+    }
+}
+
 fn parse_request_response(value: &Value) -> Option<Vec<u8>> {
     let ok = match value {
         Value::Result {
@@ -1515,6 +1523,69 @@ fn parse_request_id_and_data(input: &Value) -> Result<(String, Vec<u8>), Value> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- request_outcome and a request to an actor without handle-request (0278) ---
+
+    #[test]
+    fn request_outcome_maps_handle_request_results() {
+        let some = Value::Result {
+            ok_type: ValueType::Option(Box::new(ValueType::List(Box::new(ValueType::U8)))),
+            err_type: ValueType::String,
+            value: Ok(Box::new(Value::Option {
+                inner_type: ValueType::List(Box::new(ValueType::U8)),
+                value: Some(Box::new(Value::Bytes(b"pong".to_vec()))),
+            })),
+        };
+        assert_eq!(request_outcome(&some), Ok(b"pong".to_vec()));
+        let none = Value::Result {
+            ok_type: ValueType::Option(Box::new(ValueType::List(Box::new(ValueType::U8)))),
+            err_type: ValueType::String,
+            value: Ok(Box::new(Value::Option {
+                inner_type: ValueType::List(Box::new(ValueType::U8)),
+                value: None,
+            })),
+        };
+        assert_eq!(request_outcome(&none), Ok(vec![]));
+        let err = Value::Result {
+            ok_type: ValueType::Option(Box::new(ValueType::List(Box::new(ValueType::U8)))),
+            err_type: ValueType::String,
+            value: Err(Box::new(Value::String("no such thing".into()))),
+        };
+        assert_eq!(request_outcome(&err), Err("no such thing".to_string()));
+    }
+
+    /// The runtime answers a call to a missing export with FunctionNotFound (and
+    /// keeps the actor running); the requester gets that reason, not empty bytes.
+    #[tokio::test]
+    async fn a_request_the_actor_cant_take_answers_the_requester_with_why() {
+        use theater::actor::types::{ActorError, ActorOperation};
+        let (op_tx, mut op_rx) = tokio::sync::mpsc::channel::<ActorOperation>(4);
+        let (info_tx, _info_rx) = tokio::sync::mpsc::channel(4);
+        let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::channel(4);
+        let handle = ActorHandle::new(op_tx, info_tx, ctrl_tx);
+        tokio::spawn(async move {
+            if let Some(ActorOperation::CallFunctionPack {
+                name, response_tx, ..
+            }) = op_rx.recv().await
+            {
+                let _ = response_tx.send(Err(ActorError::FunctionNotFound(name)));
+            }
+        });
+        let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+        MessageServerHandler::process_actor_message(
+            ActorMessage::Request(ActorRequest {
+                response_tx: resp_tx,
+                data: b"ping".to_vec(),
+            }),
+            &handle,
+            &Arc::new(Mutex::new(HashMap::new())),
+        )
+        .await
+        .unwrap();
+        let answer = resp_rx.await.unwrap();
+        let why = answer.expect_err("a request the actor can't take must answer with an error");
+        assert!(why.contains("handle-request"), "{}", why);
+    }
 
     // --- parse_channel_accept -------------------------------------------------
 

@@ -698,8 +698,10 @@ impl std::fmt::Display for ChannelParticipant {
 /// that the actor knows how to parse (e.g., JSON, bincode, etc.).
 #[derive(Debug)]
 pub struct ActorRequest {
-    /// Channel to send the response back to the requester
-    pub response_tx: oneshot::Sender<Vec<u8>>,
+    /// Channel to send the response back to the requester: the actor's answer, or
+    /// why there is none (it has no handle-request export, its call failed, or it
+    /// returned an error), so a requester never takes an empty answer for a real one
+    pub response_tx: oneshot::Sender<Result<Vec<u8>, String>>,
     /// Request data (serialized parameters)
     pub data: Vec<u8>,
 }
