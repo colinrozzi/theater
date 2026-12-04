@@ -75,7 +75,8 @@ pub enum ActorError {
 
     /// The actor called panic(reason): it stops, as for a trap, with this
     /// reason in its terminal event (0279)
-    #[error("panicked: {0}")]
+    /// Displayed as the reason alone: the terminal cause adds "panicked: ".
+    #[error("{0}")]
     Panicked(String),
 }
 
