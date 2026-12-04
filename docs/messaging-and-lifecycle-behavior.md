@@ -96,7 +96,11 @@ An export call ends in one of three outcomes (0279, colin 2026-12-03):
   caller is the requesting actor (§1.3). For calls the runtime makes, the
   runtime decides: **init's err stops the actor** (spawn fails, as before);
   a tick's or a one-way message's err is recorded in the chain (`WasmError`)
-  and the actor keeps running. Before 0279, every err stopped the actor.
+  and the actor keeps running. Before 0279, every err stopped the actor. So an
+  actor whose tick keeps answering err records one `WasmError` per tick, at
+  the tick's rate, instead of stopping after the first: a watcher that took a
+  stop as the failure sign should read `WasmError` events, and an actor that
+  means to stop should call `fail`.
 - **A trap, or `fail(reason)`, kills the actor.** A trapped call sends
   `TheaterCommand::ActorError`; `theater:simple/self.fail(reason)` sends the
   same with `ActorError::Failed(reason)`. `handle_actor_error` then
