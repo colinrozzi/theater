@@ -228,7 +228,7 @@ impl Handler for SelfHandler {
                     let actor_id = id;
                     info!("[ACTOR] [{}] fail: {}", actor_id, reason);
                     tokio::spawn(async move {
-                        let error = theater::actor::types::ActorError::Failed(reason);
+                        let error = theater::actor::types::ActorError::Panicked(reason);
                         if let Err(e) =
                             theater_tx.send(TheaterCommand::ActorError { actor_id, error })
                         {

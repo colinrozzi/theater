@@ -103,7 +103,7 @@ An export call ends in one of three outcomes (0279, colin 2026-12-03):
   means to stop should call `fail`.
 - **A trap, or `fail(reason)`, kills the actor.** A trapped call sends
   `TheaterCommand::ActorError`; `theater:simple/self.fail(reason)` sends the
-  same with `ActorError::Failed(reason)`. `handle_actor_error` then
+  same with `ActorError::Panicked(reason)`. `handle_actor_error` then
   force-stops the actor with `Failed { <why> }`. Its graceful shutdown
   handlers do not run. The call that ran `fail` still returns its answer
   first (test `fail_stops_the_actor`).
