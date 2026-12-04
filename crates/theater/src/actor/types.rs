@@ -73,8 +73,8 @@ pub enum ActorError {
     #[error("{0}")]
     Returned(String),
 
-    /// The actor panicked on purpose, by calling fail(reason): it stops, as for
-    /// a trap, with this reason in its terminal Failed event (0279)
+    /// The actor called panic(reason): it stops, as for a trap, with this
+    /// reason in its terminal event (0279)
     #[error("panicked: {0}")]
     Panicked(String),
 }

@@ -31,7 +31,7 @@ pack_types! {
     imports {
         theater:simple/self {
             log: func(msg: string),
-            fail: func(reason: string) -> result<_, string>,
+            panic: func(reason: string) -> result<_, string>,
         }
         theater:simple/message-server-host {
             register: func() -> result<_, string>,
@@ -51,8 +51,9 @@ pack_types! {
 #[import(module = "theater:simple/self", name = "log")]
 fn log(msg: String);
 
-#[import(module = "theater:simple/self", name = "fail")]
-fn fail(reason: String) -> Result<(), String>;
+// `panic` is taken by setup_guest!'s panic handler, so a local name
+#[import(module = "theater:simple/self", name = "panic")]
+fn actor_panic(reason: String) -> Result<(), String>;
 
 #[import(module = "theater:simple/message-server-host", name = "register")]
 fn register() -> Result<(), String>;
@@ -128,7 +129,7 @@ fn handle_send(message: Vec<u8>) -> Value {
 }
 
 /// Handle a request — count it and reply `"response:" + request bytes`;
-/// `err` answers err instead, and `fail` also calls fail() (0279 tests).
+/// `err` answers err instead, and `panic` also calls panic() (0279 tests).
 /// Bare-ok: the ok branch is `option<list<u8>>` directly (no state slot).
 #[export(name = "theater:simple/message-server-client.handle-request")]
 fn handle_request(_request_id: String, message: Vec<u8>) -> Value {
@@ -137,15 +138,15 @@ fn handle_request(_request_id: String, message: Vec<u8>) -> Value {
         s.requests
     });
     log(alloc::format!("state-client-test: handle-request #{}", n));
-    // "err" answers err (the caller gets it; 0279); "fail" stops the actor
+    // "err" answers err (the caller gets it; 0279); "panic" stops the actor
     if message == b"err" {
         return err_result(
             ValueType::Option(Box::new(ValueType::List(Box::new(ValueType::U8)))),
             "asked to err",
         );
     }
-    if message == b"fail" {
-        let _ = fail(String::from("asked to fail"));
+    if message == b"panic" {
+        let _ = actor_panic(String::from("asked to panic"));
     }
 
     let mut response = Vec::from(b"response:" as &[u8]);

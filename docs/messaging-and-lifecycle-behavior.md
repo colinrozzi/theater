@@ -100,13 +100,13 @@ An export call ends in one of three outcomes (0279, colin 2026-12-03):
   actor whose tick keeps answering err records one `WasmError` per tick, at
   the tick's rate, instead of stopping after the first: a watcher that took a
   stop as the failure sign should read `WasmError` events, and an actor that
-  means to stop should call `fail`.
-- **A trap, or `fail(reason)`, kills the actor.** A trapped call sends
-  `TheaterCommand::ActorError`; `theater:simple/self.fail(reason)` sends the
+  means to stop should call `panic`.
+- **A panic kills the actor:** a trap, or `panic(reason)`. A trapped call sends
+  `TheaterCommand::ActorError`; `theater:simple/self.panic(reason)` sends the
   same with `ActorError::Panicked(reason)`. `handle_actor_error` then
   force-stops the actor with `Failed { <why> }`. Its graceful shutdown
-  handlers do not run. The call that ran `fail` still returns its answer
-  first (test `fail_stops_the_actor`).
+  handlers do not run. The call that ran `panic` still returns its answer
+  first (test `panic_stops_the_actor`).
 - A call to an export the actor doesn't have answers `FunctionNotFound` and
   leaves it running (0278).
 

@@ -209,30 +209,30 @@ impl Handler for SelfHandler {
             }),
         );
 
-        // fail(reason: string) -> result<_, string>: stop this actor as failed,
+        // panic(reason: string) -> result<_, string>: this actor panics, and stops
         // with reason recorded in its terminal event (0279). An export's err is an
-        // answer to its caller and leaves the actor running; this, like a trap,
+        // answer to its caller and leaves the actor running; a panic, like a trap,
         // stops it. The command is sent from a spawned task, as shutdown's is, so
-        // fail() returns before the runtime stops the actor.
-        let theater_tx_fail = self.theater_tx.clone();
+        // panic() returns before the runtime stops the actor.
+        let theater_tx_panic = self.theater_tx.clone();
         imports.define(
             "theater:simple/self",
-            "fail",
+            "panic",
             pact_result_host_fn(move |input: Value| {
-                let theater_tx = theater_tx_fail.clone();
+                let theater_tx = theater_tx_panic.clone();
                 async move {
                     let reason = match input {
                         Value::String(s) => s,
                         other => format!("{:?}", other),
                     };
                     let actor_id = id;
-                    info!("[ACTOR] [{}] fail: {}", actor_id, reason);
+                    info!("[ACTOR] [{}] panic: {}", actor_id, reason);
                     tokio::spawn(async move {
                         let error = theater::actor::types::ActorError::Panicked(reason);
                         if let Err(e) =
                             theater_tx.send(TheaterCommand::ActorError { actor_id, error })
                         {
-                            tracing::error!("[ACTOR] [{}] Failed to send fail: {}", actor_id, e);
+                            tracing::error!("[ACTOR] [{}] Failed to send panic: {}", actor_id, e);
                         }
                     });
                     Ok::<Value, Value>(Value::Tuple(vec![]))
@@ -359,7 +359,7 @@ mod tests {
             }],
         ));
         runtime_interface.add_function(Function::with_signature(
-            "fail",
+            "panic",
             vec![Param::new("reason", Type::String)],
             vec![Type::Result {
                 ok: Box::new(Type::Bool),
