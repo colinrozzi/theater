@@ -5,17 +5,24 @@
 //! primitive — there is no separate supervisor handler and no view scope; the
 //! runtime is flat and every op names its target actor by id.
 //!
-//! - `spawn` / `spawn-and-wait` — create an actor (setup + init) (mutate)
-//! - `list-actors` — every actor in the runtime (inspect)
-//! - `get-actor-status` / `-state` / `-manifest` (id) — live single-actor reads (inspect)
-//! - `stop-actor` / `kill-actor` (id) — lifecycle control (mutate)
+//! - `spawn` / `spawn-and-wait` — create an actor (setup + init) (mutate or children)
+//! - `list-actors` — every actor in the runtime (inspect), or its own children (children)
+//! - `get-actor-status` / `-state` / `-manifest` (id) — live single-actor reads (inspect, or children for its own)
+//! - `stop-actor` / `kill-actor` (id) — lifecycle control (mutate, or children for its own)
 //! - `shutdown-runtime` — shut the whole runtime down (mutate)
 //! - `subscribe-to-spawns` / `unsubscribe-from-spawns` — observe the actor
 //!   population: every actor spawned anywhere is delivered to this actor's
 //!   `handle-actor-spawn` export (births only; a death rides that actor's own
 //!   chain subscription via `lifecycle.monitor`). (inspect)
 //!
-//! Capability-gated by RuntimePermissions { inspect, mutate }.
+//! Capability-gated by RuntimePermissions { inspect, mutate, children }.
+//! `children` (0284) is control over the actor's own children only: it may
+//! spawn, and stop / kill / inspect the ids its handler spawned, never another
+//! actor and never shutdown-runtime. The runtime core stays flat: the set of
+//! children lives in the handler instance bound to the actor. A child leaves it
+//! when stopped or killed through the handler, or when a call finds it has
+//! exited. In a manifest: `[permission_policy.runtime]` with
+//! `config = { inspect = false, mutate = false, children = true }`.
 
 use serde::{Deserialize, Serialize};
 use theater::actor::handle::ActorHandle;
@@ -36,6 +43,7 @@ use theater::pack_bridge::{
 };
 
 use anyhow::Result;
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -230,6 +238,65 @@ fn require(perms: &Option<RuntimePermissions>, mutate: bool) -> Result<(), Runti
     }
 }
 
+/// The ids this actor's runtime handler spawned (0284): what a `children`
+/// grant may stop, kill and inspect. A child leaves the set when it is stopped
+/// or killed through the handler, or when a call finds it has exited.
+type Children = Arc<Mutex<HashSet<TheaterId>>>;
+
+/// Enforce spawn / spawn-and-wait: `mutate`, or `children`.
+fn require_spawn(perms: &Option<RuntimePermissions>) -> Result<(), RuntimeError> {
+    let p = perms
+        .as_ref()
+        .ok_or_else(|| RuntimeError::PermissionDenied("runtime capability not granted".into()))?;
+    if p.mutate || p.children {
+        Ok(())
+    } else {
+        Err(RuntimeError::PermissionDenied(
+            "runtime 'mutate' or 'children' capability not granted".into(),
+        ))
+    }
+}
+
+/// Enforce a call on one actor. `mutate` (stop / kill) or `inspect` (get-*)
+/// covers any actor; `children` covers only an id in `children`.
+fn require_target(
+    perms: &Option<RuntimePermissions>,
+    mutate: bool,
+    children: &Children,
+    target: TheaterId,
+) -> Result<(), RuntimeError> {
+    if let Some(p) = perms {
+        if (mutate && p.mutate) || (!mutate && p.inspect) {
+            return Ok(());
+        }
+        if p.children {
+            return if children.lock().unwrap().contains(&target) {
+                Ok(())
+            } else {
+                Err(RuntimeError::PermissionDenied(format!(
+                    "{} is not a child of this actor: the runtime 'children' capability \
+                     covers only the actors it spawned",
+                    target
+                )))
+            };
+        }
+    }
+    require(perms, mutate)
+}
+
+/// [`ensure_exists`], and a child found gone leaves `children`.
+async fn ensure_live(
+    theater_tx: &mpsc::UnboundedSender<TheaterCommand>,
+    children: &Children,
+    target: TheaterId,
+) -> Result<(), RuntimeError> {
+    let live = ensure_exists(theater_tx, target).await;
+    if let Err(RuntimeError::ActorNotFound(_)) = &live {
+        children.lock().unwrap().remove(&target);
+    }
+    live
+}
+
 /// Parse a wire `actor-id` (a string) into a TheaterId.
 fn parse_actor_id(id: &str) -> Result<TheaterId, RuntimeError> {
     id.parse()
@@ -286,6 +353,9 @@ pub struct RuntimeHandler {
     /// [`RuntimeHandler::with_built_in`]).
     built_in: Option<BuiltIn>,
     permissions: Option<RuntimePermissions>,
+    /// The ids this instance spawned, for a `children` grant. Never shared
+    /// between actors: [`Self::fresh`] starts each instance empty.
+    children: Children,
 }
 
 /// A package name and the wasm the host serves for it, so a manifest can name
@@ -305,6 +375,7 @@ impl RuntimeHandler {
             resource_cache: None,
             built_in: None,
             permissions,
+            children: Children::default(),
         }
     }
 
@@ -335,6 +406,7 @@ impl RuntimeHandler {
             resource_cache: self.resource_cache.clone(),
             built_in: self.built_in.clone(),
             permissions: self.permissions.clone(),
+            children: Children::default(),
         }
     }
 }
@@ -399,6 +471,7 @@ impl Handler for RuntimeHandler {
         let permissions = self.permissions.clone();
         let resource_cache = self.resource_cache.clone();
         let built_in = self.built_in.clone();
+        let children = self.children.clone();
         let id = ctx
             .actor_id
             .ok_or_else(|| anyhow::anyhow!("actor_id not set in HandlerContext"))?;
@@ -407,22 +480,24 @@ impl Handler for RuntimeHandler {
             .clone()
             .ok_or_else(|| anyhow::anyhow!("theater_tx not set in HandlerContext"))?;
 
-        // spawn: func(manifest, init-state, wasm-bytes) -> result<string, runtime-error>  (mutate)
+        // spawn: func(manifest, init-state, wasm-bytes) -> result<string, runtime-error>  (mutate or children)
         imports.define(
             "theater:simple/runtime",
             "spawn",
             pact_result_host_fn({
                 let permissions = permissions.clone();
+                let children = children.clone();
                 let resource_cache = resource_cache.clone();
                 let built_in = built_in.clone();
                 let theater_tx = theater_tx.clone();
                 move |input: Value| {
                     let permissions = permissions.clone();
+                    let children = children.clone();
                     let resource_cache = resource_cache.clone();
                     let built_in = built_in.clone();
                     let theater_tx = theater_tx.clone();
                     async move {
-                        require(&permissions, true)?;
+                        require_spawn(&permissions)?;
                         let (manifest_path, init_state_override, provided_wasm_bytes) = match input
                         {
                             Value::Tuple(mut args) if args.len() == 3 => {
@@ -482,7 +557,10 @@ impl Handler for RuntimeHandler {
                             return Err(Value::from(RuntimeError::RuntimeUnavailable));
                         }
                         match response_rx.await {
-                            Ok(Ok(actor_id)) => Ok(Value::String(actor_id.to_string())),
+                            Ok(Ok(actor_id)) => {
+                                children.lock().unwrap().insert(actor_id);
+                                Ok(Value::String(actor_id.to_string()))
+                            }
                             Ok(Err(e)) => Err(Value::from(RuntimeError::SpawnFailed(
                                 SpawnFailure::from(e),
                             ))),
@@ -493,22 +571,24 @@ impl Handler for RuntimeHandler {
             }),
         );
 
-        // spawn-and-wait: func(manifest, init-state, wasm-bytes, timeout-ms) -> result<option<list<u8>>, runtime-error>  (mutate)
+        // spawn-and-wait: func(manifest, init-state, wasm-bytes, timeout-ms) -> result<option<list<u8>>, runtime-error>  (mutate or children)
         imports.define(
             "theater:simple/runtime",
             "spawn-and-wait",
             pact_result_host_fn({
                 let permissions = permissions.clone();
+                let children = children.clone();
                 let resource_cache = resource_cache.clone();
                 let built_in = built_in.clone();
                 let theater_tx = theater_tx.clone();
                 move |input: Value| {
                     let permissions = permissions.clone();
+                    let children = children.clone();
                     let resource_cache = resource_cache.clone();
                     let built_in = built_in.clone();
                     let theater_tx = theater_tx.clone();
                     async move {
-                        require(&permissions, true)?;
+                        require_spawn(&permissions)?;
                         let (manifest_path, init_state_override, provided_wasm_bytes, timeout_ms) = match input {
                             Value::Tuple(mut args) if args.len() == 4 => {
                                 let timeout_ms = parse_optional_u64(&args[3]);
@@ -555,6 +635,8 @@ impl Handler for RuntimeHandler {
                             Ok(Err(e)) => return Err(Value::from(RuntimeError::SpawnFailed(SpawnFailure::from(e)))),
                             Err(_) => return Err(Value::from(RuntimeError::RuntimeUnavailable)),
                         };
+                        // a child while it runs; it leaves the set when the wait ends
+                        children.lock().unwrap().insert(actor_id);
 
                         // Drain the child's chain until its terminal event, then
                         // map the cause to spawn-and-wait's result.
@@ -575,6 +657,7 @@ impl Handler for RuntimeHandler {
                             Ok(await_terminal.await)
                         };
 
+                        children.lock().unwrap().remove(&actor_id);
                         match wait_result {
                             Ok(Some(TerminationCause::Completed { final_state })) => {
                                 Ok(option_bytes_to_value(final_state))
@@ -602,19 +685,35 @@ impl Handler for RuntimeHandler {
             }),
         );
 
-        // list-actors: func() -> result<list<actor-info>, runtime-error>  (inspect)
+        // list-actors: func() -> result<list<actor-info>, runtime-error>  (inspect: all; children: its own)
         imports.define(
             "theater:simple/runtime",
             "list-actors",
             pact_result_host_fn({
                 let permissions = permissions.clone();
+                let children = children.clone();
                 let theater_tx = theater_tx.clone();
                 move |_input: Value| {
                     let permissions = permissions.clone();
+                    let children = children.clone();
                     let theater_tx = theater_tx.clone();
                     async move {
-                        require(&permissions, false)?;
-                        let actors = get_actors(&theater_tx).await?;
+                        // inspect lists every actor; children alone, only its own
+                        // (and a child that has exited leaves the set)
+                        let only_children = match &permissions {
+                            Some(p) if p.inspect => false,
+                            Some(p) if p.children => true,
+                            _ => {
+                                require(&permissions, false)?;
+                                false
+                            }
+                        };
+                        let mut actors = get_actors(&theater_tx).await?;
+                        if only_children {
+                            let mut mine = children.lock().unwrap();
+                            mine.retain(|c| actors.iter().any(|(id, _, _)| id == c));
+                            actors.retain(|(id, _, _)| mine.contains(id));
+                        }
                         let items: Vec<Value> = actors
                             .iter()
                             .map(|(id, name, parent)| Value::Record {
@@ -642,20 +741,22 @@ impl Handler for RuntimeHandler {
             }),
         );
 
-        // get-actor-status: func(id) -> result<string, runtime-error>  (inspect)
+        // get-actor-status: func(id) -> result<string, runtime-error>  (inspect, or children for its own)
         imports.define(
             "theater:simple/runtime",
             "get-actor-status",
             pact_result_host_fn({
                 let permissions = permissions.clone();
+                let children = children.clone();
                 let theater_tx = theater_tx.clone();
                 move |input: Value| {
                     let permissions = permissions.clone();
+                    let children = children.clone();
                     let theater_tx = theater_tx.clone();
                     async move {
-                        require(&permissions, false)?;
                         let target = parse_target(input)?;
-                        ensure_exists(&theater_tx, target).await?;
+                        require_target(&permissions, false, &children, target)?;
+                        ensure_live(&theater_tx, &children, target).await?;
                         let (rtx, rrx) = oneshot::channel();
                         theater_tx
                             .send(TheaterCommand::GetActorStatus {
@@ -673,20 +774,22 @@ impl Handler for RuntimeHandler {
             }),
         );
 
-        // get-actor-state: func(id) -> result<option<list<u8>>, runtime-error>  (inspect)
+        // get-actor-state: func(id) -> result<option<list<u8>>, runtime-error>  (inspect, or children for its own)
         imports.define(
             "theater:simple/runtime",
             "get-actor-state",
             pact_result_host_fn({
                 let permissions = permissions.clone();
+                let children = children.clone();
                 let theater_tx = theater_tx.clone();
                 move |input: Value| {
                     let permissions = permissions.clone();
+                    let children = children.clone();
                     let theater_tx = theater_tx.clone();
                     async move {
-                        require(&permissions, false)?;
                         let target = parse_target(input)?;
-                        ensure_exists(&theater_tx, target).await?;
+                        require_target(&permissions, false, &children, target)?;
+                        ensure_live(&theater_tx, &children, target).await?;
                         let (rtx, rrx) = oneshot::channel();
                         theater_tx
                             .send(TheaterCommand::GetActorState {
@@ -704,20 +807,22 @@ impl Handler for RuntimeHandler {
             }),
         );
 
-        // get-actor-manifest: func(id) -> result<string, runtime-error>  (inspect)
+        // get-actor-manifest: func(id) -> result<string, runtime-error>  (inspect, or children for its own)
         imports.define(
             "theater:simple/runtime",
             "get-actor-manifest",
             pact_result_host_fn({
                 let permissions = permissions.clone();
+                let children = children.clone();
                 let theater_tx = theater_tx.clone();
                 move |input: Value| {
                     let permissions = permissions.clone();
+                    let children = children.clone();
                     let theater_tx = theater_tx.clone();
                     async move {
-                        require(&permissions, false)?;
                         let target = parse_target(input)?;
-                        ensure_exists(&theater_tx, target).await?;
+                        require_target(&permissions, false, &children, target)?;
+                        ensure_live(&theater_tx, &children, target).await?;
                         let (rtx, rrx) = oneshot::channel();
                         theater_tx
                             .send(TheaterCommand::GetActorManifest {
@@ -740,20 +845,22 @@ impl Handler for RuntimeHandler {
             }),
         );
 
-        // stop-actor: func(id) -> result<_, runtime-error>  (mutate, graceful)
+        // stop-actor: func(id) -> result<_, runtime-error>  (mutate, or children for its own; graceful)
         imports.define(
             "theater:simple/runtime",
             "stop-actor",
             pact_result_host_fn({
                 let permissions = permissions.clone();
+                let children = children.clone();
                 let theater_tx = theater_tx.clone();
                 move |input: Value| {
                     let permissions = permissions.clone();
+                    let children = children.clone();
                     let theater_tx = theater_tx.clone();
                     async move {
-                        require(&permissions, true)?;
                         let target = parse_target(input)?;
-                        ensure_exists(&theater_tx, target).await?;
+                        require_target(&permissions, true, &children, target)?;
+                        ensure_live(&theater_tx, &children, target).await?;
                         let (rtx, rrx) = oneshot::channel();
                         theater_tx
                             .send(TheaterCommand::StopActor {
@@ -762,7 +869,10 @@ impl Handler for RuntimeHandler {
                             })
                             .map_err(|_| RuntimeError::RuntimeUnavailable)?;
                         match rrx.await {
-                            Ok(Ok(())) => Ok(Value::Tuple(vec![])),
+                            Ok(Ok(())) => {
+                                children.lock().unwrap().remove(&target);
+                                Ok(Value::Tuple(vec![]))
+                            }
                             Ok(Err(e)) => Err(Value::from(RuntimeError::Internal(e.to_string()))),
                             Err(_) => Err(Value::from(RuntimeError::RuntimeUnavailable)),
                         }
@@ -771,20 +881,22 @@ impl Handler for RuntimeHandler {
             }),
         );
 
-        // kill-actor: func(id) -> result<_, runtime-error>  (mutate, force)
+        // kill-actor: func(id) -> result<_, runtime-error>  (mutate, or children for its own; force)
         imports.define(
             "theater:simple/runtime",
             "kill-actor",
             pact_result_host_fn({
                 let permissions = permissions.clone();
+                let children = children.clone();
                 let theater_tx = theater_tx.clone();
                 move |input: Value| {
                     let permissions = permissions.clone();
+                    let children = children.clone();
                     let theater_tx = theater_tx.clone();
                     async move {
-                        require(&permissions, true)?;
                         let target = parse_target(input)?;
-                        ensure_exists(&theater_tx, target).await?;
+                        require_target(&permissions, true, &children, target)?;
+                        ensure_live(&theater_tx, &children, target).await?;
                         let (rtx, rrx) = oneshot::channel();
                         theater_tx
                             .send(TheaterCommand::TerminateActor {
@@ -793,7 +905,10 @@ impl Handler for RuntimeHandler {
                             })
                             .map_err(|_| RuntimeError::RuntimeUnavailable)?;
                         match rrx.await {
-                            Ok(Ok(())) => Ok(Value::Tuple(vec![])),
+                            Ok(Ok(())) => {
+                                children.lock().unwrap().remove(&target);
+                                Ok(Value::Tuple(vec![]))
+                            }
                             Ok(Err(e)) => Err(Value::from(RuntimeError::Internal(e.to_string()))),
                             Err(_) => Err(Value::from(RuntimeError::RuntimeUnavailable)),
                         }
@@ -1180,14 +1295,318 @@ mod tests {
         let ro = Some(RuntimePermissions {
             inspect: true,
             mutate: false,
+            children: false,
         });
         assert!(require(&ro, false).is_ok());
         assert!(require(&ro, true).is_err());
         let rw = Some(RuntimePermissions {
             inspect: true,
             mutate: true,
+            children: false,
         });
         assert!(require(&rw, false).is_ok());
         assert!(require(&rw, true).is_ok());
+    }
+
+    /// A fake runtime for the host functions: `live` actors, a fresh id per
+    /// spawn, stop and kill remove, shutdown is counted. Returns the command
+    /// sender, the live list and the shutdown count.
+    type FakeRuntime = (
+        mpsc::UnboundedSender<TheaterCommand>,
+        Arc<Mutex<Vec<TheaterId>>>,
+        Arc<Mutex<u32>>,
+    );
+
+    fn fake_runtime(live: Vec<TheaterId>) -> FakeRuntime {
+        let (tx, mut rx) = mpsc::unbounded_channel::<TheaterCommand>();
+        let live = Arc::new(Mutex::new(live));
+        let shutdowns = Arc::new(Mutex::new(0));
+        let (l, n) = (live.clone(), shutdowns.clone());
+        tokio::spawn(async move {
+            while let Some(cmd) = rx.recv().await {
+                match cmd {
+                    TheaterCommand::SpawnActor { response_tx, .. } => {
+                        let id = TheaterId::generate();
+                        l.lock().unwrap().push(id);
+                        let _ = response_tx.send(Ok(id));
+                    }
+                    TheaterCommand::GetActors { response_tx } => {
+                        let rows = l
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|id| (*id, "a".to_string(), None))
+                            .collect();
+                        let _ = response_tx.send(Ok(rows));
+                    }
+                    TheaterCommand::StopActor {
+                        actor_id,
+                        response_tx,
+                    }
+                    | TheaterCommand::TerminateActor {
+                        actor_id,
+                        response_tx,
+                    } => {
+                        l.lock().unwrap().retain(|id| *id != actor_id);
+                        let _ = response_tx.send(Ok(()));
+                    }
+                    TheaterCommand::ShutdownRuntime => *n.lock().unwrap() += 1,
+                    _ => {}
+                }
+            }
+        });
+        (tx, live, shutdowns)
+    }
+
+    /// Register a runtime handler with `perms` for actor `me`, and return its
+    /// host functions by name.
+    fn host_fns(
+        perms: RuntimePermissions,
+        me: TheaterId,
+        theater_tx: mpsc::UnboundedSender<TheaterCommand>,
+    ) -> std::collections::HashMap<String, theater::pack_bridge::HostFn> {
+        let mut h = RuntimeHandler::new(RuntimeHostConfig {}, Some(perms)).fresh();
+        let mut imports = theater::pack_bridge::HostImports::new();
+        let mut ctx = HandlerContext::new();
+        ctx.actor_id = Some(me);
+        ctx.theater_tx = Some(theater_tx);
+        h.register_host_functions(&mut imports, &mut ctx).unwrap();
+        imports
+            .imports()
+            .iter()
+            .map(|i| (i.function.clone(), i.func.clone()))
+            .collect()
+    }
+
+    /// The runtime-error case name of an err answer, or "ok".
+    async fn call(
+        fns: &std::collections::HashMap<String, theater::pack_bridge::HostFn>,
+        name: &str,
+        input: Value,
+    ) -> (String, Value) {
+        match (fns[name])(input).await.expect("host fn") {
+            Value::Result { value: Ok(v), .. } => ("ok".to_string(), *v),
+            Value::Result { value: Err(e), .. } => match *e {
+                Value::Variant {
+                    case_name, payload, ..
+                } => (
+                    case_name,
+                    payload.into_iter().next().unwrap_or(Value::Tuple(vec![])),
+                ),
+                other => ("err".to_string(), other),
+            },
+            other => panic!("not a result: {other:?}"),
+        }
+    }
+
+    fn spawn_args(manifest: &str) -> Value {
+        Value::Tuple(vec![
+            Value::String(manifest.to_string()),
+            Value::Option {
+                inner_type: ValueType::String,
+                value: None,
+            },
+            Value::Option {
+                inner_type: ValueType::List(Box::new(ValueType::U8)),
+                value: Some(Box::new(Value::Bytes(b"wasm".to_vec()))),
+            },
+        ])
+    }
+
+    /// 0284: with only `children`, an actor spawns, inspects, stops and kills
+    /// its own children, and is refused for any other actor and for
+    /// shutdown-runtime.
+    #[tokio::test]
+    async fn a_children_grant_covers_only_the_actors_it_spawned() {
+        let dir = std::env::temp_dir().join(format!("runtime-children-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join("child.toml");
+        std::fs::write(
+            &manifest,
+            "name = \"child\"\nversion = \"0.1.0\"\npackage = \"x.wasm\"\n",
+        )
+        .unwrap();
+        let manifest = manifest.to_string_lossy().to_string();
+
+        let (me, sibling) = (TheaterId::generate(), TheaterId::generate());
+        let (tx, live, shutdowns) = fake_runtime(vec![me, sibling]);
+        let perms = RuntimePermissions {
+            children: true,
+            ..Default::default()
+        };
+        let fns = host_fns(perms, me, tx);
+
+        // spawn two children
+        let (r, a) = call(&fns, "spawn", spawn_args(&manifest)).await;
+        assert_eq!(r, "ok", "{a:?}");
+        let (r, b) = call(&fns, "spawn", spawn_args(&manifest)).await;
+        assert_eq!(r, "ok", "{b:?}");
+        let (a, b) = (a, b);
+
+        // list-actors shows only its own
+        let (r, list) = call(&fns, "list-actors", Value::Tuple(vec![])).await;
+        assert_eq!(r, "ok");
+        let Value::List { items, .. } = list else {
+            panic!()
+        };
+        assert_eq!(items.len(), 2, "{items:?}");
+
+        // stop one child, kill the other
+        assert_eq!(call(&fns, "stop-actor", a.clone()).await.0, "ok");
+        assert_eq!(call(&fns, "kill-actor", b.clone()).await.0, "ok");
+        assert_eq!(*live.lock().unwrap(), vec![me, sibling]);
+
+        // a stopped child has left the set: refused, as any non-child
+        let (r, why) = call(&fns, "stop-actor", a).await;
+        assert_eq!(r, "permission-denied", "{why:?}");
+        // a sibling and itself: refused, and they keep running
+        for other in [sibling, me] {
+            let target = Value::String(other.to_string());
+            for f in [
+                "stop-actor",
+                "kill-actor",
+                "get-actor-status",
+                "get-actor-state",
+                "get-actor-manifest",
+            ] {
+                let (r, why) = call(&fns, f, target.clone()).await;
+                assert_eq!(r, "permission-denied", "{f} {other}: {why:?}");
+            }
+        }
+        assert_eq!(*live.lock().unwrap(), vec![me, sibling]);
+        // never shutdown-runtime, nor the spawn subscriptions
+        assert_eq!(
+            call(&fns, "shutdown-runtime", Value::Tuple(vec![])).await.0,
+            "permission-denied"
+        );
+        assert_eq!(
+            call(&fns, "subscribe-to-spawns", Value::Tuple(vec![]))
+                .await
+                .0,
+            "permission-denied"
+        );
+        assert_eq!(*shutdowns.lock().unwrap(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 0284: a child that exits on its own leaves the set: list-actors drops it,
+    /// and a call on it is refused like any other non-child.
+    #[tokio::test]
+    async fn a_child_that_exits_leaves_the_set() {
+        let dir =
+            std::env::temp_dir().join(format!("runtime-children-exit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join("child.toml");
+        std::fs::write(
+            &manifest,
+            "name = \"child\"\nversion = \"0.1.0\"\npackage = \"x.wasm\"\n",
+        )
+        .unwrap();
+        let manifest = manifest.to_string_lossy().to_string();
+
+        let me = TheaterId::generate();
+        let (tx, live, _) = fake_runtime(vec![me]);
+        let fns = host_fns(
+            RuntimePermissions {
+                children: true,
+                ..Default::default()
+            },
+            me,
+            tx,
+        );
+        let (_, a) = call(&fns, "spawn", spawn_args(&manifest)).await;
+        let (_, b) = call(&fns, "spawn", spawn_args(&manifest)).await;
+        let Value::String(a_id) = &a else { panic!() };
+        let Value::String(b_id) = &b else { panic!() };
+        // both exit by themselves
+        live.lock()
+            .unwrap()
+            .retain(|id| id.to_string() != *a_id && id.to_string() != *b_id);
+
+        // a call finds a gone: not-found the first time, then it is no child
+        assert_eq!(
+            call(&fns, "stop-actor", a.clone()).await.0,
+            "actor-not-found"
+        );
+        assert_eq!(call(&fns, "stop-actor", a).await.0, "permission-denied");
+        // list-actors drops b, and then b is no child either
+        let (_, list) = call(&fns, "list-actors", Value::Tuple(vec![])).await;
+        let Value::List { items, .. } = list else {
+            panic!()
+        };
+        assert!(items.is_empty(), "{items:?}");
+        assert_eq!(
+            call(&fns, "get-actor-status", b).await.0,
+            "permission-denied"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Children are per actor: another actor's handler starts with none, so a
+    /// sibling's child is not its child.
+    #[tokio::test]
+    async fn each_actor_has_its_own_children() {
+        let dir = std::env::temp_dir().join(format!("runtime-children-own-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join("child.toml");
+        std::fs::write(
+            &manifest,
+            "name = \"child\"\nversion = \"0.1.0\"\npackage = \"x.wasm\"\n",
+        )
+        .unwrap();
+        let manifest = manifest.to_string_lossy().to_string();
+
+        let (one, two) = (TheaterId::generate(), TheaterId::generate());
+        let (tx, live, _) = fake_runtime(vec![one, two]);
+        let perms = RuntimePermissions {
+            children: true,
+            ..Default::default()
+        };
+        let template = RuntimeHandler::new(RuntimeHostConfig {}, Some(perms.clone()));
+        let fns_for = |me: TheaterId| {
+            let mut h = template.fresh();
+            let mut imports = theater::pack_bridge::HostImports::new();
+            let mut ctx = HandlerContext::new();
+            ctx.actor_id = Some(me);
+            ctx.theater_tx = Some(tx.clone());
+            h.register_host_functions(&mut imports, &mut ctx).unwrap();
+            imports
+                .imports()
+                .iter()
+                .map(|i| (i.function.clone(), i.func.clone()))
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let (f1, f2) = (fns_for(one), fns_for(two));
+        let (_, child) = call(&f1, "spawn", spawn_args(&manifest)).await;
+        assert_eq!(
+            call(&f2, "stop-actor", child.clone()).await.0,
+            "permission-denied"
+        );
+        assert_eq!(live.lock().unwrap().len(), 3);
+        assert_eq!(call(&f1, "stop-actor", child).await.0, "ok");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// mutate and inspect are unchanged: they cover every actor.
+    #[test]
+    fn mutate_and_inspect_cover_any_actor() {
+        let none = Children::default();
+        let any = TheaterId::generate();
+        let rw = Some(RuntimePermissions {
+            inspect: true,
+            mutate: true,
+            ..Default::default()
+        });
+        assert!(require_target(&rw, true, &none, any).is_ok());
+        assert!(require_target(&rw, false, &none, any).is_ok());
+        assert!(require_spawn(&rw).is_ok());
+        let ro = Some(RuntimePermissions {
+            inspect: true,
+            ..Default::default()
+        });
+        assert!(require_target(&ro, false, &none, any).is_ok());
+        assert!(require_target(&ro, true, &none, any).is_err());
+        assert!(require_spawn(&ro).is_err());
+        assert!(require_spawn(&None).is_err());
     }
 }

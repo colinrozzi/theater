@@ -409,12 +409,21 @@ pub struct RuntimePermissions {
     /// shut the runtime down.
     #[serde(default)]
     pub mutate: bool,
+    /// Control over its own children only (0284): spawn / spawn-and-wait, and
+    /// stop / kill / get-actor-* / list-actors for the actors this actor
+    /// spawned, which its runtime handler remembers. Never another actor, never
+    /// shutdown-runtime. `mutate` includes it.
+    #[serde(default)]
+    pub children: bool,
 }
 impl PartialOrd for RuntimePermissions {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         // parent (self) must grant everything the child (other) requests; the child
         // exceeds the parent if it wants a capability the parent lacks.
-        if (other.inspect && !self.inspect) || (other.mutate && !self.mutate) {
+        if (other.inspect && !self.inspect)
+            || (other.mutate && !self.mutate)
+            || (other.children && !(self.children || self.mutate))
+        {
             return None;
         }
         Some(if self == other {
@@ -479,6 +488,7 @@ impl HandlerPermission {
             runtime: Some(RuntimePermissions {
                 inspect: true,
                 mutate: true,
+                children: true,
             }),
             store: Some(StorePermissions),
             timing: Some(TimingPermissions {
@@ -702,9 +712,12 @@ impl RestrictWith<MessageServerPermissions> for MessageServerPermissions {
 impl RestrictWith<RuntimePermissions> for RuntimePermissions {
     fn restrict_with(&self, restriction: &RuntimePermissions) -> Self {
         // Intersect: a restricted grant keeps a capability only if BOTH allow it.
+        // `mutate` includes `children`, on either side.
         RuntimePermissions {
             inspect: self.inspect && restriction.inspect,
             mutate: self.mutate && restriction.mutate,
+            children: (self.children || self.mutate)
+                && (restriction.children || restriction.mutate),
         }
     }
 }
@@ -809,10 +822,12 @@ mod tests {
         let full = RuntimePermissions {
             inspect: true,
             mutate: true,
+            children: false,
         };
         let inspect_only = RuntimePermissions {
             inspect: true,
             mutate: false,
+            children: false,
         };
         let none = RuntimePermissions::default();
 
@@ -837,20 +852,58 @@ mod tests {
         let full = RuntimePermissions {
             inspect: true,
             mutate: true,
+            children: false,
         };
         let inspect_only = RuntimePermissions {
             inspect: true,
             mutate: false,
+            children: false,
         };
         let mutate_only = RuntimePermissions {
             inspect: false,
             mutate: true,
+            children: false,
         };
         // Restricting full by inspect-only yields inspect-only.
         assert_eq!(full.restrict_with(&inspect_only), inspect_only);
         // Restricting inspect-only by mutate-only yields nothing (disjoint).
         assert_eq!(
             inspect_only.restrict_with(&mutate_only),
+            RuntimePermissions::default()
+        );
+    }
+
+    /// 0284: `children` is its own grant, which `mutate` includes.
+    #[test]
+    fn test_runtime_children_grant() {
+        let mutate = RuntimePermissions {
+            mutate: true,
+            ..Default::default()
+        };
+        let children = RuntimePermissions {
+            children: true,
+            ..Default::default()
+        };
+        let inspect = RuntimePermissions {
+            inspect: true,
+            ..Default::default()
+        };
+        // a mutate parent may grant children; a children parent may not grant
+        // mutate; an inspect parent may grant neither
+        assert!(mutate.partial_cmp(&children).is_some());
+        assert_eq!(children.partial_cmp(&mutate), None);
+        assert_eq!(inspect.partial_cmp(&children), None);
+        assert_eq!(
+            children.partial_cmp(&children),
+            Some(std::cmp::Ordering::Equal)
+        );
+        // a mutate grant restricted to children keeps children, not mutate
+        assert_eq!(mutate.restrict_with(&children), children);
+        // a children grant restricted by mutate stays children
+        assert_eq!(children.restrict_with(&mutate), children);
+        // and restricted by inspect it is gone
+        assert_eq!(
+            children.restrict_with(&inspect),
             RuntimePermissions::default()
         );
     }
