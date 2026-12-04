@@ -192,21 +192,32 @@ async fn active_mode_bounded_drop_under_flood() {
         tokio::spawn(async move { udp_recv_loop(2, h, actor, dropped, false, cancel).await })
     };
 
-    // Flood well past ACTIVE_DELIVERY_CAP.
+    // Flood past ACTIVE_DELIVERY_CAP in bursts the kernel's receive buffer
+    // holds, yielding between them, until the loop drops. Sent in one go, a
+    // busy runner could leave the loop unscheduled while the kernel itself
+    // dropped most of the flood, so fewer than CAP + 2 datagrams reached the
+    // loop and it never had to drop (theater#270's CI, 0286).
+    const BURST: usize = 32;
     let peer = bind_udp("127.0.0.1:0".parse().unwrap()).unwrap();
-    for _ in 0..(ACTIVE_DELIVERY_CAP * 4) {
-        let _ = peer.send_to(b"flood", h_addr).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut sent = 0;
+    while dropped.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+        for _ in 0..BURST {
+            let _ = peer.send_to(b"flood", h_addr).await;
+        }
+        sent += BURST;
+        tokio::time::sleep(Duration::from_millis(2)).await;
     }
-
-    let dropped_some = poll_until(
-        || dropped.load(Ordering::Relaxed) > 0,
-        Duration::from_secs(5),
-    )
-    .await;
     assert!(
-        dropped_some,
-        "bounded active delivery must DROP under a flood a wedged actor can't drain (got {})",
-        dropped.load(Ordering::Relaxed)
+        dropped.load(Ordering::Relaxed) > 0,
+        "bounded active delivery must DROP under a flood a wedged actor can't drain \
+         (sent {sent}, none dropped)"
+    );
+    // and only once the bound was exceeded: one datagram in delivery plus a
+    // full queue of ACTIVE_DELIVERY_CAP came before the first drop
+    assert!(
+        sent > ACTIVE_DELIVERY_CAP,
+        "dropped after only {sent} datagrams, under the cap of {ACTIVE_DELIVERY_CAP}"
     );
     // The wedged mock never answers the in-flight call_function, so the loop's
     // delivery task can't drain — cancel then ABORT (don't await, which would
