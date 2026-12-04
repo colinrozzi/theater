@@ -38,10 +38,10 @@ pub enum ShutdownType {
     /// Brutal, immediate teardown — a deliberate force-kill. Recorded as
     /// `Killed`.
     Force,
-    /// The actor crashed. Tear it down forcefully (its wasm is broken — same
-    /// teardown as `Force`, never the graceful corpse-shutdown path) and carry
-    /// the error as the termination cause. Recorded as `Failed`.
-    Failed(String),
+    /// The actor panicked (a trap, or `self.panic`). Tear it down forcefully
+    /// (same teardown as `Force`, never the graceful corpse-shutdown path) and
+    /// carry the error as the termination cause. Recorded as `Panicked`.
+    Panicked(String),
 }
 
 /// Controller that can broadcast shutdown signals to multiple receivers.

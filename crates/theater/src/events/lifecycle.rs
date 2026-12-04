@@ -36,10 +36,10 @@ pub enum TerminationCause {
     /// Clean, self-driven exit: init returned, self-shutdown, or a graceful stop
     /// that ran to completion. `final_state` = the actor's last state, if any.
     Completed { final_state: Option<Vec<u8>> },
-    /// The guest errored or trapped. `error` is the (structured, at the source)
-    /// `ActorError`'s rendering — the chain carries it as a string, like the
-    /// existing wasm-error events.
-    Failed { error: String },
+    /// The guest panicked: a trap, or a call to `self.panic(reason)` (0279; an
+    /// export's err doesn't stop the actor, except init's). `error` is the
+    /// `ActorError`'s rendering, carried as a string like the wasm-error events.
+    Panicked { error: String },
     /// Stopped by an external graceful command (a supervisor `stop`, the runtime
     /// cascade).
     Stopped,
@@ -55,7 +55,7 @@ impl std::fmt::Display for TerminationCause {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             TerminationCause::Completed { .. } => write!(f, "completed"),
-            TerminationCause::Failed { error } => write!(f, "failed: {error}"),
+            TerminationCause::Panicked { error } => write!(f, "panicked: {error}"),
             TerminationCause::Stopped => write!(f, "stopped"),
             TerminationCause::Killed => write!(f, "killed"),
             TerminationCause::PeerKilled { peer } => write!(f, "peer killed: {peer}"),
@@ -101,7 +101,7 @@ mod tests {
             },
         });
         roundtrip(ActorLifecycleEvent::Terminated {
-            cause: TerminationCause::Failed {
+            cause: TerminationCause::Panicked {
                 error: "boom".into(),
             },
         });

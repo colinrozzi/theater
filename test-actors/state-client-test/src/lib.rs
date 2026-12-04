@@ -31,6 +31,7 @@ pack_types! {
     imports {
         theater:simple/self {
             log: func(msg: string),
+            panic: func(reason: string) -> result<_, string>,
         }
         theater:simple/message-server-host {
             register: func() -> result<_, string>,
@@ -49,6 +50,10 @@ pack_types! {
 
 #[import(module = "theater:simple/self", name = "log")]
 fn log(msg: String);
+
+// `panic` is taken by setup_guest!'s panic handler, so a local name
+#[import(module = "theater:simple/self", name = "panic")]
+fn actor_panic(reason: String) -> Result<(), String>;
 
 #[import(module = "theater:simple/message-server-host", name = "register")]
 fn register() -> Result<(), String>;
@@ -78,6 +83,16 @@ fn ok_unit() -> Value {
     }
 }
 
+/// `result<_, string>::err(why)`: the export's own answer, which goes to its
+/// caller and leaves the actor running (0279).
+fn err_result(ok_type: ValueType, why: &str) -> Value {
+    Value::Result {
+        ok_type,
+        err_type: ValueType::String,
+        value: Err(Box::new(Value::String(String::from(why)))),
+    }
+}
+
 fn bytes_to_list(bytes: Vec<u8>) -> Value {
     Value::List {
         elem_type: ValueType::U8,
@@ -99,9 +114,12 @@ fn init(_config: Value) -> Value {
     ok_unit()
 }
 
-/// Handle a one-way message — count it.
+/// Handle a one-way message — count it; `err` answers err instead.
 #[export(name = "theater:simple/message-server-client.handle-send")]
-fn handle_send(_message: Vec<u8>) -> Value {
+fn handle_send(message: Vec<u8>) -> Value {
+    if message == b"err" {
+        return err_result(ValueType::Tuple(vec![]), "asked to err");
+    }
     let n = ActorState::with_mut(|s| {
         s.sends += 1;
         s.sends
@@ -110,7 +128,8 @@ fn handle_send(_message: Vec<u8>) -> Value {
     ok_unit()
 }
 
-/// Handle a request — count it and reply `"response:" + request bytes`.
+/// Handle a request — count it and reply `"response:" + request bytes`;
+/// `err` answers err instead, and `panic` also calls panic() (0279 tests).
 /// Bare-ok: the ok branch is `option<list<u8>>` directly (no state slot).
 #[export(name = "theater:simple/message-server-client.handle-request")]
 fn handle_request(_request_id: String, message: Vec<u8>) -> Value {
@@ -119,6 +138,16 @@ fn handle_request(_request_id: String, message: Vec<u8>) -> Value {
         s.requests
     });
     log(alloc::format!("state-client-test: handle-request #{}", n));
+    // "err" answers err (the caller gets it; 0279); "panic" stops the actor
+    if message == b"err" {
+        return err_result(
+            ValueType::Option(Box::new(ValueType::List(Box::new(ValueType::U8)))),
+            "asked to err",
+        );
+    }
+    if message == b"panic" {
+        let _ = actor_panic(String::from("asked to panic"));
+    }
 
     let mut response = Vec::from(b"response:" as &[u8]);
     response.extend_from_slice(&message);

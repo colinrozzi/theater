@@ -66,6 +66,17 @@ pub enum ActorError {
 
     #[error("Handler error: {0}")]
     HandlerError(String),
+
+    /// The function ran and returned err: the guest's own answer, not a failure.
+    /// It goes to the caller; the actor keeps running, unless the call was init
+    /// (0279). Its text is the guest's.
+    #[error("{0}")]
+    Returned(String),
+
+    /// The actor called panic(reason): it stops, as for a trap, with this
+    /// reason in its terminal event (0279)
+    #[error("panicked: {0}")]
+    Panicked(String),
 }
 
 /// # ActorOperation

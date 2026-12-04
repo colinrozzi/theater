@@ -906,9 +906,9 @@ async fn link_does_not_fire_on_completed() {
     );
 }
 
-/// A subject that traps (`Failed`) does take its linked actor with it.
+/// A subject that traps (`Panicked`) does take its linked actor with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn link_fires_on_failed() {
+async fn link_fires_on_panicked() {
     let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
     let temp = tempfile::tempdir().expect("temp dir");
     std::env::set_var("THEATER_HOME", temp.path());

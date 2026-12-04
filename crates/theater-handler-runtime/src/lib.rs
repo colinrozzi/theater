@@ -115,9 +115,9 @@ pub enum SpawnFailure {
     /// The actor's `init` export returned an error or trapped.
     #[error("init failed: {0}")]
     InitFailed(String),
-    /// (spawn-and-wait) the child actor errored while we waited for it.
-    #[error("child failed: {0}")]
-    ChildFailed(String),
+    /// (spawn-and-wait) the child actor panicked while we waited for it.
+    #[error("child panicked: {0}")]
+    ChildPanicked(String),
     /// (spawn-and-wait) the child was stopped by something else while waiting.
     #[error("child stopped externally: {0}")]
     ChildStopped(String),
@@ -140,7 +140,7 @@ impl From<SpawnFailure> for Value {
             SpawnFailure::MissingInterface(m) => (5, "missing-interface", m),
             SpawnFailure::MissingMetadata(m) => (6, "missing-metadata", m),
             SpawnFailure::InitFailed(m) => (7, "init-failed", m),
-            SpawnFailure::ChildFailed(m) => (8, "child-failed", m),
+            SpawnFailure::ChildPanicked(m) => (8, "child-panicked", m),
             SpawnFailure::ChildStopped(m) => (9, "child-stopped", m),
             SpawnFailure::Timeout(m) => (10, "timeout", m),
             SpawnFailure::Internal(m) => (11, "internal", m),
@@ -579,8 +579,8 @@ impl Handler for RuntimeHandler {
                             Ok(Some(TerminationCause::Completed { final_state })) => {
                                 Ok(option_bytes_to_value(final_state))
                             }
-                            Ok(Some(TerminationCause::Failed { error })) => {
-                                Err(Value::from(RuntimeError::SpawnFailed(SpawnFailure::ChildFailed(format!("child actor {} failed: {}", actor_id, error)))))
+                            Ok(Some(TerminationCause::Panicked { error })) => {
+                                Err(Value::from(RuntimeError::SpawnFailed(SpawnFailure::ChildPanicked(format!("child actor {} panicked: {}", actor_id, error)))))
                             }
                             Ok(Some(cause)) => {
                                 Err(Value::from(RuntimeError::SpawnFailed(SpawnFailure::ChildStopped(format!("child actor {} was stopped ({:?})", actor_id, cause)))))

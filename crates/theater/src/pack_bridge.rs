@@ -654,6 +654,20 @@ pub fn decode_value(bytes: &[u8]) -> Result<Value> {
     packr_core::abi::decode(bytes).map_err(|e| anyhow::anyhow!("Failed to decode value: {:?}", e))
 }
 
+/// An export that returned err (as opposed to a trap): the guest's own answer,
+/// which goes to whoever called it (0279). The runtime tells it from a failure
+/// by downcasting a call's error to this type.
+#[derive(Debug, Clone)]
+pub struct GuestErr(pub String);
+
+impl std::fmt::Display for GuestErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GuestErr {}
+
 /// Decode a function result.
 ///
 /// Expected format: `result<R, string>` where `R` is the function's own return
@@ -672,7 +686,7 @@ fn decode_function_result(value: Value) -> Result<Vec<u8>> {
                 Value::String(s) => s,
                 other => format!("{:?}", other),
             };
-            Err(anyhow::anyhow!("Function returned error: {}", error_msg))
+            Err(anyhow::Error::new(GuestErr(error_msg)))
         }
         // Handle Value::Variant (alternative encoding)
         Value::Variant {
@@ -687,11 +701,9 @@ fn decode_function_result(value: Value) -> Result<Vec<u8>> {
                 Value::String(s) => s,
                 other => format!("{:?}", other),
             };
-            Err(anyhow::anyhow!("Function returned error: {}", error_msg))
+            Err(anyhow::Error::new(GuestErr(error_msg)))
         }
-        Value::Variant { tag: 1, .. } => {
-            Err(anyhow::anyhow!("Function returned error (no message)"))
-        }
+        Value::Variant { tag: 1, .. } => Err(anyhow::Error::new(GuestErr(String::new()))),
         Value::Variant { tag, .. } => {
             Err(anyhow::anyhow!("Unexpected result variant tag: {}", tag))
         }

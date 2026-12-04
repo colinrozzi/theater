@@ -209,6 +209,37 @@ impl Handler for SelfHandler {
             }),
         );
 
+        // panic(reason: string) -> result<_, string>: this actor panics, and stops
+        // with reason recorded in its terminal event (0279). An export's err is an
+        // answer to its caller and leaves the actor running; a panic, like a trap,
+        // stops it. The command is sent from a spawned task, as shutdown's is, so
+        // panic() returns before the runtime stops the actor.
+        let theater_tx_panic = self.theater_tx.clone();
+        imports.define(
+            "theater:simple/self",
+            "panic",
+            pact_result_host_fn(move |input: Value| {
+                let theater_tx = theater_tx_panic.clone();
+                async move {
+                    let reason = match input {
+                        Value::String(s) => s,
+                        other => format!("{:?}", other),
+                    };
+                    let actor_id = id;
+                    info!("[ACTOR] [{}] panic: {}", actor_id, reason);
+                    tokio::spawn(async move {
+                        let error = theater::actor::types::ActorError::Panicked(reason);
+                        if let Err(e) =
+                            theater_tx.send(TheaterCommand::ActorError { actor_id, error })
+                        {
+                            tracing::error!("[ACTOR] [{}] Failed to send panic: {}", actor_id, e);
+                        }
+                    });
+                    Ok::<Value, Value>(Value::Tuple(vec![]))
+                }
+            }),
+        );
+
         ctx.mark_satisfied("theater:simple/self");
         Ok(())
     }
@@ -322,6 +353,14 @@ mod tests {
                 Type::Option(Box::new(Type::List(Box::new(Type::U8)))),
             )],
             // Note: result<_, string> uses Bool for ok type to match pack-guest-macros convention
+            vec![Type::Result {
+                ok: Box::new(Type::Bool),
+                err: Box::new(Type::String),
+            }],
+        ));
+        runtime_interface.add_function(Function::with_signature(
+            "panic",
+            vec![Param::new("reason", Type::String)],
             vec![Type::Result {
                 ok: Box::new(Type::Bool),
                 err: Box::new(Type::String),

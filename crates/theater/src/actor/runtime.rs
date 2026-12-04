@@ -41,6 +41,9 @@ use super::types::ActorInfo;
 /// components that make up an actor's execution environment, including handlers and communication
 /// channels. It's responsible for starting the actor, setting up its capabilities via handlers,
 /// executing operations, and ensuring proper shutdown.
+/// The export the runtime calls to start an actor; its err stops the actor (0279).
+const INIT_EXPORT: &str = "theater:simple/actor.init";
+
 pub struct ActorRuntime;
 
 /// # Result of starting an actor
@@ -951,6 +954,20 @@ impl ActorRuntime {
                                 return;
                             }
                         }
+                        // The export returned err (0279): that is its answer, so the
+                        // caller gets it and the actor keeps running. The one exception
+                        // is init: an actor whose init answers err doesn't start.
+                        if let ActorError::Returned(_) = &actor_error {
+                            if name != INIT_EXPORT {
+                                if let Err(e) = response_tx.send(Err(actor_error)) {
+                                    error!(
+                                        "Failed to send '{}''s err to its caller: {:?}",
+                                        name, e
+                                    );
+                                }
+                                return;
+                            }
+                        }
                         let _ = theater_tx.send(TheaterCommand::ActorError {
                             actor_id: actor_instance.id(),
                             error: actor_error.clone(),
@@ -1142,6 +1159,13 @@ impl ActorRuntime {
                     })
                     .await;
 
+                // The export returned err: its answer, recorded above like any
+                // error, and handed back as Returned so the caller gets it and the
+                // actor isn't failed for it (0279). A trap stays Internal.
+                if let Some(guest) = e.downcast_ref::<crate::pack_bridge::GuestErr>() {
+                    info!("Function '{}' returned err: {}", name, guest);
+                    return Err(ActorError::Returned(guest.0.clone()));
+                }
                 error!("Failed to execute function '{}': {:#}", name, e);
                 return Err(ActorError::Internal(event));
             }

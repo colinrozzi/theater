@@ -254,3 +254,147 @@ async fn a_call_to_a_missing_export_errors_and_the_actor_keeps_running() {
         .expect("response channel");
     assert_eq!(response, Ok(b"response:still here".to_vec()));
 }
+
+/// Spawn state-client-test, run its init, and return its id and handle.
+async fn spawn_initialized(
+    theater_tx: &mpsc::UnboundedSender<TheaterCommand>,
+) -> (theater::id::TheaterId, theater::actor::handle::ActorHandle) {
+    let wasm_bytes =
+        std::fs::read(wasm_path()).expect("read state-client-test wasm (see the first test)");
+    let (setup_tx, setup_rx) = oneshot::channel();
+    theater_tx
+        .send(TheaterCommand::SetupActor {
+            wasm_bytes,
+            name: Some("state-client-test".to_string()),
+            manifest: Some(manifest("state-client-test")),
+            init_state: default_init_state(),
+            response_tx: setup_tx,
+            subscription_tx: None,
+            parent_id: None,
+        })
+        .expect("send SetupActor");
+    let actor_id = timeout(Duration::from_secs(10), setup_rx)
+        .await
+        .expect("setup timeout")
+        .expect("setup channel")
+        .expect("setup ok");
+    let (h_tx, h_rx) = oneshot::channel();
+    theater_tx
+        .send(TheaterCommand::GetActorHandle {
+            actor_id,
+            response_tx: h_tx,
+        })
+        .expect("send GetActorHandle");
+    let handle = timeout(Duration::from_secs(5), h_rx)
+        .await
+        .expect("handle timeout")
+        .expect("handle channel")
+        .expect("handle present");
+    handle
+        .call_function(
+            "theater:simple/actor.init".to_string(),
+            Value::Tuple(vec![]),
+        )
+        .await
+        .expect("init call");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    (actor_id, handle)
+}
+
+/// Route a request to `actor_id` and wait for its answer; None if none came.
+async fn request(
+    router: &MessageRouter,
+    actor_id: &theater::id::TheaterId,
+    data: &[u8],
+) -> Option<Result<Vec<u8>, String>> {
+    let (resp_tx, resp_rx) = oneshot::channel::<Result<Vec<u8>, String>>();
+    let (ack_tx, ack_rx) = oneshot::channel();
+    router
+        .route_message(MessageCommand::SendMessage {
+            target_id: *actor_id,
+            message: ActorMessage::Request(ActorRequest {
+                response_tx: resp_tx,
+                data: data.to_vec(),
+            }),
+            response_tx: ack_tx,
+        })
+        .await
+        .ok()?;
+    let _ = timeout(Duration::from_secs(5), ack_rx).await;
+    timeout(Duration::from_secs(5), resp_rx).await.ok()?.ok()
+}
+
+/// 0279: an export that returns err answers its caller with that err, and the
+/// actor keeps running: a request's err reaches the requester, and a one-way
+/// message's err is recorded. Only a trap or panic() stops the actor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_exports_err_goes_to_its_caller_and_the_actor_keeps_running() {
+    let _ = tracing_subscriber::fmt().with_env_filter("warn").try_init();
+    let router = MessageRouter::new();
+    let theater_tx = start_runtime(router.clone());
+    let (actor_id, handle) = spawn_initialized(&theater_tx).await;
+
+    // a request answered err: the requester gets the guest's own text
+    assert_eq!(
+        request(&router, &actor_id, b"err").await,
+        Some(Err("asked to err".to_string()))
+    );
+    // a direct call answered err: ActorError::Returned
+    let direct = handle
+        .call_function(
+            "theater:simple/message-server-client.handle-send".to_string(),
+            Value::Tuple(vec![Value::Bytes(b"err".to_vec())]),
+        )
+        .await;
+    assert_eq!(
+        direct,
+        Err(theater::actor::types::ActorError::Returned(
+            "asked to err".to_string()
+        ))
+    );
+    // a one-way message answered err
+    let (ack_tx, ack_rx) = oneshot::channel();
+    router
+        .route_message(MessageCommand::SendMessage {
+            target_id: actor_id,
+            message: ActorMessage::Send(theater::messages::ActorSend {
+                data: b"err".to_vec(),
+            }),
+            response_tx: ack_tx,
+        })
+        .await
+        .expect("route send");
+    let _ = timeout(Duration::from_secs(5), ack_rx).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // after all three, the actor still answers
+    assert_eq!(
+        request(&router, &actor_id, b"still here").await,
+        Some(Ok(b"response:still here".to_vec()))
+    );
+}
+
+/// 0279: panic(reason) stops the actor, as a trap does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn panic_stops_the_actor() {
+    let _ = tracing_subscriber::fmt().with_env_filter("warn").try_init();
+    let router = MessageRouter::new();
+    let theater_tx = start_runtime(router.clone());
+    let (actor_id, _handle) = spawn_initialized(&theater_tx).await;
+
+    // the request that calls panic() still gets its answer
+    assert_eq!(
+        request(&router, &actor_id, b"panic").await,
+        Some(Ok(b"response:panic".to_vec()))
+    );
+    // then the actor is gone: nothing answers
+    let mut gone = false;
+    for _ in 0..25 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if !matches!(request(&router, &actor_id, b"hello").await, Some(Ok(_))) {
+            gone = true;
+            break;
+        }
+    }
+    assert!(gone, "the actor still answers after panic()");
+}

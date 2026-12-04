@@ -42,7 +42,8 @@ deliberately deferred issue.
 - The sender gets `Err("Actor not found")` only when the target has no
   mailbox: it never registered, or it stopped (ms:285).
 - If the target's handler fails, the receiver logs it (ms:888). The sender is
-  not told.
+  not told. A `handle-send` that returns err is recorded in the target's chain
+  (a `WasmError` event) and the target keeps running (0279).
 - Order: messages from one sender to one target arrive in order (the router is
   sequential and the mailbox is first-in, first-out). There is no ordering
   across different sender/target pairs.
@@ -52,9 +53,12 @@ deliberately deferred issue.
 ### 1.3 `request` (the caller waits for a reply)
 
 - The caller gets the bytes that `handle-request` returned.
-- **A failure looks like an empty reply.** If the handler returns an error or
-  a reply that can't be parsed, or the call fails (a trap), the caller gets
-  `vec![]` (ms:572, ms:577).
+- **An err is an error answer.** If `handle-request` returns err, the caller
+  gets `Err(<the guest's text>)` and the target keeps running (0279; test
+  `an_exports_err_goes_to_its_caller_and_the_actor_keeps_running`, 2026-12-03).
+  A target without `handle-request` answers `Err("Function not found: …")` and
+  keeps running (0278). A trap answers with its error, and the target stops
+  (§2.1).
 - **Deferred replies don't work.** `respond-to-request` and `cancel-request`
   (ms:1016, ms:1044) look the id up in `outstanding_requests`, but nothing
   inserts into that map: `process_actor_message` takes it as
@@ -79,15 +83,32 @@ deliberately deferred issue.
 
 `initiate_teardown` in rt is the single stop decision. It records one
 `Lifecycle(Terminated { cause })` event on the actor's chain. A second stop is
-a no-op. The causes are `Completed { final_state }`, `Failed { error }`,
+a no-op. The causes are `Completed { final_state }`, `Panicked { error }`,
 `Stopped`, `Killed`, and `PeerKilled { peer }`.
 
-- **A trap kills the actor.** A failed call sends `TheaterCommand::ActorError`
-  (`theater/src/actor/runtime.rs:923`). `handle_actor_error` (rt:1032) then
-  force-stops the actor with `Failed { <trap text> }`. Its graceful shutdown
-  handlers do not run.
-- **An export that returns a normal error value** (a WIT `err`, not a trap) is
-  an ordinary return. The actor keeps running.
+An export call ends in one of three outcomes (0279, colin 2026-12-03):
+
+- **ok:** an ordinary return.
+- **err** (the export returned `result::err`): its answer, which goes to
+  whoever called it, and the actor keeps running. The runtime tells it from a
+  trap by `pack_bridge::GuestErr` and passes it on as `ActorError::Returned`
+  (`theater/src/actor/runtime.rs`, the call's error arm). For a request the
+  caller is the requesting actor (§1.3). For calls the runtime makes, the
+  runtime decides: **init's err stops the actor** (spawn fails, as before);
+  a tick's or a one-way message's err is recorded in the chain (`WasmError`)
+  and the actor keeps running. Before 0279, every err stopped the actor. So an
+  actor whose tick keeps answering err records one `WasmError` per tick, at
+  the tick's rate, instead of stopping after the first: a watcher that took a
+  stop as the failure sign should read `WasmError` events, and an actor that
+  means to stop should call `panic`.
+- **A panic kills the actor:** a trap, or `panic(reason)`. A trapped call sends
+  `TheaterCommand::ActorError`; `theater:simple/self.panic(reason)` sends the
+  same with `ActorError::Panicked(reason)`. `handle_actor_error` then
+  force-stops the actor with `Panicked { <why> }`. Its graceful shutdown
+  handlers do not run. The call that ran `panic` still returns its answer
+  first (test `panic_stops_the_actor`).
+- A call to an export the actor doesn't have answers `FunctionNotFound` and
+  leaves it running (0278).
 
 ### 2.2 Who hears about it
 
@@ -152,7 +173,7 @@ event **in the host** (`theater-handler-lifecycle/src/lib.rs`).
 
 | Call | Pattern | On a match |
 |---|---|---|
-| `link(subject)` (l.306) | `abnormal_termination()` (l.317): every cause but `Completed` | The caller is stopped with `PeerKilled`. Directed: `A link B` stops A when B dies, not the reverse. A subject that completes normally doesn't stop A (ticket 0053 T4, 2026-11-03; tests `link_does_not_fire_on_completed`, `link_fires_on_failed`) |
+| `link(subject)` (l.306) | `abnormal_termination()` (l.317): every cause but `Completed` | The caller is stopped with `PeerKilled`. Directed: `A link B` stops A when B dies, not the reverse. A subject that completes normally doesn't stop A (ticket 0053 T4, 2026-11-03; tests `link_does_not_fire_on_completed`, `link_fires_on_panicked`) |
 | `monitor(subject)` (l.328) | `any_termination()` (l.339): **terminal only** | `handle-actor-event(subject, event-type, data)` once, when the subject dies |
 | `monitor-filtered(subject, pattern)` (l.350) | The caller's pattern | `handle-actor-event` for matching events only |
 
@@ -201,8 +222,7 @@ responsive and drop the excess. Tests: `self_monitor_is_an_error`,
   such as a global subscription.
 - A full mailbox or a slow channel accept stalls the router for everyone
   (§1.1, §1.4).
-- Deferred request replies don't work, and request failures look like empty
-  replies (§1.3).
+- Deferred request replies don't work (§1.3).
 
 ## 5. Keeping this page true
 
