@@ -83,7 +83,7 @@ deliberately deferred issue.
 
 `initiate_teardown` in rt is the single stop decision. It records one
 `Lifecycle(Terminated { cause })` event on the actor's chain. A second stop is
-a no-op. The causes are `Completed { final_state }`, `Failed { error }`,
+a no-op. The causes are `Completed { final_state }`, `Panicked { error }`,
 `Stopped`, `Killed`, and `PeerKilled { peer }`.
 
 An export call ends in one of three outcomes (0279, colin 2026-12-03):
@@ -104,7 +104,7 @@ An export call ends in one of three outcomes (0279, colin 2026-12-03):
 - **A panic kills the actor:** a trap, or `panic(reason)`. A trapped call sends
   `TheaterCommand::ActorError`; `theater:simple/self.panic(reason)` sends the
   same with `ActorError::Panicked(reason)`. `handle_actor_error` then
-  force-stops the actor with `Failed { <why> }`. Its graceful shutdown
+  force-stops the actor with `Panicked { <why> }`. Its graceful shutdown
   handlers do not run. The call that ran `panic` still returns its answer
   first (test `panic_stops_the_actor`).
 - A call to an export the actor doesn't have answers `FunctionNotFound` and
@@ -173,7 +173,7 @@ event **in the host** (`theater-handler-lifecycle/src/lib.rs`).
 
 | Call | Pattern | On a match |
 |---|---|---|
-| `link(subject)` (l.306) | `abnormal_termination()` (l.317): every cause but `Completed` | The caller is stopped with `PeerKilled`. Directed: `A link B` stops A when B dies, not the reverse. A subject that completes normally doesn't stop A (ticket 0053 T4, 2026-11-03; tests `link_does_not_fire_on_completed`, `link_fires_on_failed`) |
+| `link(subject)` (l.306) | `abnormal_termination()` (l.317): every cause but `Completed` | The caller is stopped with `PeerKilled`. Directed: `A link B` stops A when B dies, not the reverse. A subject that completes normally doesn't stop A (ticket 0053 T4, 2026-11-03; tests `link_does_not_fire_on_completed`, `link_fires_on_panicked`) |
 | `monitor(subject)` (l.328) | `any_termination()` (l.339): **terminal only** | `handle-actor-event(subject, event-type, data)` once, when the subject dies |
 | `monitor-filtered(subject, pattern)` (l.350) | The caller's pattern | `handle-actor-event` for matching events only |
 

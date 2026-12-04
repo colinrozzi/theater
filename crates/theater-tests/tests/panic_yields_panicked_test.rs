@@ -1,12 +1,12 @@
-//! Regression lock: **a steady-state guest panic yields a `Failed` termination
+//! Regression lock: **a steady-state guest panic yields a `Panicked` termination
 //! that monitors receive.**
 //!
 //! `packr-guest` 0.24.1 fixed the guest panic handler: a panic in a post-init
 //! handler callback now turns into a wasm **trap**. Before that fix the handler
 //! was `loop {}` — a panic SPUN SILENTLY: the actor never trapped, the runtime
-//! never reported `Failed`, and the terminal event was never delivered, so a
+//! never reported `Panicked`, and the terminal event was never delivered, so a
 //! supervisor/monitor could not catch a steady-state crash. Now the trap → the
-//! runtime reports `Failed` → the terminal event flows to monitors. This test
+//! runtime reports `Panicked` → the terminal event flows to monitors. This test
 //! locks that end-to-end path so it can't silently regress.
 //!
 //! Shape (mirrors `supervisor_actor_test` + `message_server_client_test`):
@@ -15,14 +15,14 @@
 //!   - call `panic-child`'s `boom` — it panics → traps → surfaces to the caller
 //!     as an `ActorError` (asserted `Err`),
 //!   - poll the monitor's state until it records `"terminated"` — i.e. the
-//!     `Failed` terminal event reached the monitor's `handle-actor-event`.
+//!     `Panicked` terminal event reached the monitor's `handle-actor-event`.
 //!
 //! ## What only CI verifies
 //! This harness is checked with `cargo check -p theater-tests --test
-//! panic_yields_failed_test`; the *behavior* is verified only in CI, because it
+//! panic_yields_panicked_test`; the *behavior* is verified only in CI, because it
 //! needs the two actors **built to wasm32** (there is no wasm32 target locally):
 //!   - building `panic-child` (pinned `packr-guest` 0.24.1) and `monitor-test`,
-//!   - the actual spawn → `boom` → **trap** → `Failed` → deliver-to-monitor —
+//!   - the actual spawn → `boom` → **trap** → `Panicked` → deliver-to-monitor —
 //!     the 0.24.1 panic-trap only happens on wasm32, so only a CI run that reads
 //!     the real `.wasm` exercises the fix this test locks.
 
@@ -228,11 +228,11 @@ async fn monitor_received(
 }
 
 /// A panic in a *post-init* handler call traps (packr-guest 0.24.1), the runtime
-/// reports `Failed`, and that terminal event is delivered to a monitor. Before
-/// 0.24.1 the panic spun silently — no trap, no `Failed`, nothing delivered —
+/// reports `Panicked`, and that terminal event is delivered to a monitor. Before
+/// 0.24.1 the panic spun silently — no trap, no `Panicked`, nothing delivered —
 /// so this whole path never fired and a supervisor could not catch the crash.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn panic_in_call_yields_failed_terminal_delivered_to_monitor() {
+async fn panic_in_call_yields_panicked_terminal_delivered_to_monitor() {
     let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
     let temp = tempfile::tempdir().expect("temp dir");
     std::env::set_var("THEATER_HOME", temp.path());
@@ -276,7 +276,7 @@ async fn panic_in_call_yields_failed_terminal_delivered_to_monitor() {
         boom
     );
 
-    // (d) The Failed termination must reach the monitor. Before the 0.24.1 trap
+    // (d) The Panicked termination must reach the monitor. Before the 0.24.1 trap
     // fix this never arrived (the panic spun silently); its arrival is exactly
     // what this test locks. Poll the monitor's recorded last-event-type.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -290,7 +290,7 @@ async fn panic_in_call_yields_failed_terminal_delivered_to_monitor() {
         }
         if std::time::Instant::now() > deadline {
             panic!(
-                "monitor never received the Failed terminal event after the guest panic; \
+                "monitor never received the Panicked terminal event after the guest panic; \
                  last recorded state = {:?}",
                 monitor_received(&theater_tx, monitor.clone()).await
             );

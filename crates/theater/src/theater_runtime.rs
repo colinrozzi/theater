@@ -1126,7 +1126,7 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
         // NOT run its graceful shutdown handlers / wait on a corpse) and record
         // the terminal event as `Failed{error}`.
         debug!("Shutting down actor {:?} due to error", actor_id);
-        self.stop_actor(actor_id, ShutdownType::Failed(error.to_string()))
+        self.stop_actor(actor_id, ShutdownType::Panicked(error.to_string()))
             .await
             .map_err(|e| {
                 error!("Failed to stop actor after error: {}", e);
@@ -1218,7 +1218,7 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
     /// Stop an actor by [`ShutdownType`] — a thin wrapper over
     /// [`Self::initiate_teardown`] mapping the shutdown kind to the recorded
     /// terminal cause (`Graceful`→`Stopped`, `Force`→`Killed`,
-    /// `Failed`→`Failed`). The real teardown is the actor task's job (see
+    /// `Panicked`→`Panicked`). The real teardown is the actor task's job (see
     /// `initiate_teardown`); this only signals it and, optionally, waits.
     /// `await_teardown`: when true (the external-stop path), block until the
     /// actor's teardown actually completes before returning, so a caller that
@@ -1238,7 +1238,7 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
         let (cause, force) = match shutdown_type {
             ShutdownType::Graceful => (TerminationCause::Stopped, false),
             ShutdownType::Force => (TerminationCause::Killed, true),
-            ShutdownType::Failed(e) => (TerminationCause::Failed { error: e }, false),
+            ShutdownType::Panicked(e) => (TerminationCause::Panicked { error: e }, false),
         };
         let _ = self.initiate_teardown(actor_id, cause, force).await;
         Ok(())

@@ -45,7 +45,7 @@ pub fn any_termination() -> Pattern {
 }
 
 /// The match-any set for an **abnormal** termination: every cause except
-/// `Completed` (`Failed`, `Stopped`, `Killed`, `PeerKilled`). The fate filter a
+/// `Completed` (`Panicked`, `Stopped`, `Killed`, `PeerKilled`). The fate filter a
 /// link keys on: a subject that completes normally does not take its linked
 /// actors down (`docs/actor-relationships-and-lifecycle.md` §3).
 ///
@@ -62,7 +62,7 @@ pub fn abnormal_termination() -> Vec<Pattern> {
         )
     };
     vec![
-        terminated(Pattern::variant("Failed", [Pattern::any()])),
+        terminated(Pattern::variant("Panicked", [Pattern::any()])),
         terminated(Pattern::variant("Stopped", [])),
         terminated(Pattern::variant("Killed", [])),
         terminated(Pattern::variant("PeerKilled", [Pattern::any()])),
@@ -85,7 +85,7 @@ mod tests {
         let pat = any_termination();
         for cause in [
             TerminationCause::Completed { final_state: None },
-            TerminationCause::Failed { error: "x".into() },
+            TerminationCause::Panicked { error: "x".into() },
             TerminationCause::Stopped,
             TerminationCause::Killed,
         ] {
@@ -102,7 +102,7 @@ mod tests {
             pats.iter().any(|p| p.matches(&v))
         };
         for cause in [
-            TerminationCause::Failed { error: "x".into() },
+            TerminationCause::Panicked { error: "x".into() },
             TerminationCause::Stopped,
             TerminationCause::Killed,
             TerminationCause::PeerKilled { peer: "p".into() },

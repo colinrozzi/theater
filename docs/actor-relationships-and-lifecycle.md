@@ -194,13 +194,13 @@ pub enum ActorLifecycleEvent {
 
 pub enum TerminationCause {
     Completed { final_state: Option<Vec<u8>> }, // clean self-driven exit  (← Success)
-    Failed    { error: ActorError },            // guest error / trap      (← Error)
+    Panicked  { error: ActorError },            // trap or self.panic    (← Error)
     Stopped,                                     // graceful external stop  (← ExternalStop)
     Killed,                                      // brutal force-kill
 }
 ```
 
-**Fate propagation default (resolves §7.2):** `Failed`, `Stopped`, and `Killed`
+**Fate propagation default (resolves §7.2):** `Panicked`, `Stopped`, and `Killed`
 propagate a fate-link; **`Completed` does not** — a child finishing its job
 cleanly must not tear down its fate-peers. That's the Erlang default ("normal
 exit doesn't propagate"), expressed as a filter over the cause rather than a
@@ -259,7 +259,7 @@ Everything else recasts as a *consumer* of this substrate:
    §3: one typed `Terminated { cause }` event, fired on every death path.
    (Filter *representation* — how a subscription names a set of these types on
    the wire — is still to pin when the substrate is built.)
-2. ~~**Normal vs abnormal death.**~~ **RESOLVED** — `Failed`/`Stopped`/`Killed`
+2. ~~**Normal vs abnormal death.**~~ **RESOLVED** — `Panicked`/`Stopped`/`Killed`
    propagate fate; `Completed` does not (§3).
 3. **Permissions.** Who may `link`/`monitor` whom — is it view-scoped like the
    supervisor ops (you can only attach within your view), unrestricted, or its

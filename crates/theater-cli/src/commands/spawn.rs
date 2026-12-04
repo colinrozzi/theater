@@ -329,8 +329,8 @@ async fn run(args: &SpawnArgs, ctx: &CommandContext, call_init: bool) -> Result<
                                     let _ = std::io::stdout().flush();
                                 }
                                 TerminationCause::Completed { final_state: None } => {}
-                                TerminationCause::Failed { error } => {
-                                    eprintln!("Actor error: {}", error);
+                                TerminationCause::Panicked { error } => {
+                                    eprintln!("Actor panicked: {}", error);
                                     std::process::exit(1);
                                 }
                                 other => debug!("Actor terminated: {:?}", other),

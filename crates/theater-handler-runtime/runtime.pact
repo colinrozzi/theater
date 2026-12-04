@@ -52,7 +52,7 @@ interface runtime {
         missing-interface(string),  // no handler provides a required interface (grant?)
         missing-metadata(string),   // actor has no __pack_types — not a valid Pack actor
         init-failed(string),        // the actor's own init export errored or trapped
-        child-failed(string),       // (spawn-and-wait) the child errored while waited on
+        child-panicked(string),     // (spawn-and-wait) the child panicked while waited on
         child-stopped(string),      // (spawn-and-wait) the child was stopped externally
         timeout(string),            // (spawn-and-wait) the child didn't finish in time
         internal(string),           // spawn-time host-internal failure (detail preserved)
