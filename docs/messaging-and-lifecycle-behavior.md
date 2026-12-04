@@ -122,6 +122,12 @@ parent as `None` (rt:521-528). `SubscribeToSpawns` (`theater/src/messages.rs:379
 does carry the parent id, so a host that wants lineage can keep it from that
 stream. **Stopping a parent does not stop its children.**
 
+The runtime handler's `children` grant (0284) keeps its own lineage: the ids
+that actor's handler spawned, in memory only. It lets the parent stop, kill and
+inspect those children and no other actor. A parent that restarts starts with
+an empty set, so children it started before are out of its reach (and still
+running) until they end or the daemon restarts.
+
 ### 2.4 Restart
 
 There is none in the runtime. The unused `RestartActor` command, which only

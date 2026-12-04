@@ -23,6 +23,13 @@
 //! when stopped or killed through the handler, or when a call finds it has
 //! exited. In a manifest: `[permission_policy.runtime]` with
 //! `config = { inspect = false, mutate = false, children = true }`.
+//!
+//! The set lives only in memory. After the parent restarts it is empty, so the
+//! parent can no longer stop or inspect children it started before: it fails
+//! safe (it can act on no one), and those children run until they end or the
+//! daemon restarts. Theater doesn't stop a parent's children when the parent
+//! stops (docs/messaging-and-lifecycle-behavior.md §2.3); a child that should
+//! end with its parent links to it (`lifecycle.link`).
 
 use serde::{Deserialize, Serialize};
 use theater::actor::handle::ActorHandle;
