@@ -290,7 +290,17 @@ Paths are under `crates/`; "rt" is `theater/src/theater_runtime.rs`.
   `idle_timeout_secs` and `max_connections` live on state shared by every
   tcp actor in the runtime: `max_connections` is the host's and a manifest's
   value is ignored (lib.rs:1212); the last manifest to set
-  `idle_timeout_secs` sets it for all. udp's peer check is a string prefix,
+  `idle_timeout_secs` sets it for all. `connect_timeout_secs` and
+  `client_handshake_timeout_secs` (ticket 0303, 2026-12-06) are each actor's
+  own: `connect()` gives up on the TCP connect after the first, and the
+  client TLS handshake (`connect()`'s, and `upgrade-to-tls-client`, which
+  holds the connection's lock while it runs) after the second, closing the
+  connection. Unset is 10 s for both (the server handshake's
+  `TLS_HANDSHAKE_TIMEOUT`); `0` is no deadline. A child may set either to
+  anything: they bound only how long that actor waits. Before them a peer
+  that never answered held the calling actor until the kernel gave up on the
+  connect (minutes), or forever in the handshake.
+  udp's peer check is a string prefix,
   so `"10.0.0.1"` also admits `10.0.0.10` (`theater-handler-udp/src/lib.rs:505`).
 - **A transfer needs the capability on the receiving side** (ticket 0076,
   2026-11-07). Each actor's process and tcp handler records what that actor

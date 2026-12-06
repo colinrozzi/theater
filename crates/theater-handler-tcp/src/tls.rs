@@ -76,6 +76,9 @@ pub struct TlsContext {
     /// acceptor is built but used only by explicit upgrade-to-tls-server
     /// calls (STARTTLS-style protocols).
     pub server_auto_handshake: bool,
+    /// Deadline for a client TLS handshake (`client_handshake_timeout_secs`);
+    /// `None` is no deadline.
+    pub client_handshake_timeout: Option<std::time::Duration>,
 }
 
 impl TlsContext {
@@ -126,6 +129,10 @@ impl TlsContext {
                     .as_ref()
                     .map(|c| c.auto_handshake)
                     .unwrap_or(true),
+                client_handshake_timeout: crate::deadline_secs(
+                    config.client_handshake_timeout_secs,
+                    crate::TLS_HANDSHAKE_TIMEOUT,
+                ),
             }))
         }
     }
