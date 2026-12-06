@@ -3256,6 +3256,7 @@ dependencies = [
  "handlebars",
  "hex",
  "indicatif",
+ "libc",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -3549,6 +3550,7 @@ dependencies = [
 name = "theater-stage"
 version = "0.1.2"
 dependencies = [
+ "tempfile",
  "theater",
  "theater-handler-filesystem",
  "theater-handler-http-client",
