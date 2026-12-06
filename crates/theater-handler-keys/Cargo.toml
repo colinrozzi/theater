@@ -1,0 +1,32 @@
+[package]
+name = "theater-handler-keys"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+
+description = "Key handler for Theater: signing, sealing and opening with keys the host holds and actors never see"
+
+[dependencies]
+theater = { workspace = true }
+serde = { workspace = true }
+anyhow.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+sha2.workspace = true
+getrandom = "0.2"
+base64 = "0.21"
+ed25519-dalek = "2"
+p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pem", "pkcs8"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+chacha20poly1305 = "0.10"
+aes-gcm = "0.10"
+hkdf = "0.12"
+
+[dev-dependencies]
+tempfile = "3"

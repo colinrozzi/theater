@@ -7,7 +7,7 @@
 //!
 //! [`standard_handlers`] builds a [`HandlerRegistry`] with the standard battery of
 //! handlers (self, lifecycle, store, runtime, message-server, rpc,
-//! tcp, udp, terminal, timer, loop, process, podman, http-client). It is the *single* answer to
+//! tcp, udp, terminal, timer, random, keys, loop, process, podman, http-client). It is the *single* answer to
 //! "what is a standard Theater node," reused by the CLI, the integration tests,
 //! and any embedder — instead of each hand-rolling the same registration.
 //!
@@ -31,6 +31,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use theater_handler_filesystem::FileSystemHandler;
 use theater_handler_http_client::HttpClientHandler;
+use theater_handler_keys::{KeysHandler, KeysHandlerConfig};
 use theater_handler_lifecycle::LifecycleHandler;
 use theater_handler_loop::LoopHandler;
 use theater_handler_message_server::{MessageRouter, MessageServerHandler};
@@ -53,6 +54,10 @@ pub struct StandardHandlers {
     /// Shared fetch cache for `static_package` child spawns. Handed to the
     /// runtime handler so repeat spawns of the same wasm hit the cache.
     pub resource_cache: Arc<ResourceCache>,
+    /// The key handler's directory: where `theater:simple/keys` keeps the keys
+    /// actors sign, seal and open with. Keep it outside every actor's
+    /// filesystem root. `None` (default) has the key verbs return an error.
+    pub key_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for StandardHandlers {
@@ -60,6 +65,7 @@ impl Default for StandardHandlers {
         Self {
             show_actor_logs: false,
             resource_cache: Arc::new(ResourceCache::new()),
+            key_dir: None,
         }
     }
 }
@@ -134,6 +140,12 @@ pub fn standard_handlers(
     // Random — cryptographically-secure OS entropy (chain-recorded for
     // deterministic replay). A guest has no ambient entropy of its own.
     registry.register(RandomHandler::new(RandomHandlerConfig::default()));
+
+    // Keys — sign, seal and open with keys the host holds; an actor names a
+    // key and never sees one. No [[handler]] block, no keys.
+    registry.register(KeysHandler::new(KeysHandlerConfig {
+        dir: opts.key_dir.clone(),
+    }));
 
     // Loop — cooperative looping with yield points.
     registry.register(LoopHandler::new());
