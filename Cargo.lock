@@ -3069,6 +3069,7 @@ dependencies = [
  "rustls 0.23.40",
  "rustls-pemfile 2.2.0",
  "serde",
+ "sha2",
  "theater",
  "tokio",
  "tokio-rustls 0.26.4",
