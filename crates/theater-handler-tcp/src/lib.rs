@@ -613,6 +613,9 @@ struct SharedTcpState {
     /// Each actor with this handler and its allowlists, so `transfer` can
     /// refuse a target that could not have made the connection itself.
     receivers: std::sync::Mutex<HashMap<TheaterId, TcpReceiver>>,
+    /// Accept errors that backed an accept loop off, since the handler started
+    /// (0289): what the out-of-descriptors test counts.
+    accept_errors: AtomicU64,
 }
 
 impl SharedTcpState {
@@ -627,6 +630,7 @@ impl SharedTcpState {
             tls_upgrades: Mutex::new(HashMap::new()),
             tls_upgrades_changed: tokio::sync::watch::channel(0).0,
             receivers: std::sync::Mutex::new(HashMap::new()),
+            accept_errors: AtomicU64::new(0),
         }
     }
 
@@ -896,6 +900,79 @@ async fn close_and_remove_connection(st: &Arc<SharedTcpState>, conn_id: u64) {
     }
 }
 
+/// The first wait after a failed accept, its cap, and how often a failure that
+/// lasts is logged again (0289).
+const ACCEPT_BACKOFF_FIRST: std::time::Duration = std::time::Duration::from_millis(10);
+const ACCEPT_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(1);
+const ACCEPT_ERROR_NOTE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What to log for a failed accept: the first of an episode, a reminder while
+/// it lasts (at most every [`ACCEPT_ERROR_NOTE_EVERY`]), or nothing.
+#[derive(Debug, PartialEq)]
+enum AcceptNote {
+    Started,
+    Ongoing,
+    Quiet,
+}
+
+/// Backoff for an accept loop whose `accept()` fails (0289). Out of file
+/// descriptors (EMFILE/ENFILE), every accept fails at once, so retrying at once
+/// spins a core and floods the log: 80 million lines in 13 minutes on
+/// 2026-11-17, and on server2 an old supervisor's syslog filled the disk. So
+/// wait 10 ms, doubling to 1 s, until an accept succeeds; log an episode's first
+/// error, a reminder at most once a minute, and its count when it ends.
+#[derive(Debug, Default)]
+struct AcceptBackoff {
+    delay: Option<std::time::Duration>,
+    errors: u64,
+    since: Option<std::time::Instant>,
+    noted: Option<std::time::Instant>,
+}
+
+impl AcceptBackoff {
+    /// An accept failed at `now`: how long to wait before the next, and what to log.
+    fn failed(&mut self, now: std::time::Instant) -> (std::time::Duration, AcceptNote) {
+        self.errors += 1;
+        let delay = match self.delay {
+            None => ACCEPT_BACKOFF_FIRST,
+            Some(d) => (d * 2).min(ACCEPT_BACKOFF_MAX),
+        };
+        self.delay = Some(delay);
+        let note = match self.noted {
+            None => {
+                self.since = Some(now);
+                AcceptNote::Started
+            }
+            Some(at) if now.duration_since(at) >= ACCEPT_ERROR_NOTE_EVERY => AcceptNote::Ongoing,
+            Some(_) => return (delay, AcceptNote::Quiet),
+        };
+        self.noted = Some(now);
+        (delay, note)
+    }
+
+    /// An accept succeeded at `now`: the episode it ends (its error count and
+    /// length), if one was running.
+    fn succeeded(&mut self, now: std::time::Instant) -> Option<(u64, std::time::Duration)> {
+        let ended = self
+            .since
+            .map(|since| (self.errors, now.duration_since(since)));
+        *self = Self::default();
+        ended
+    }
+}
+
+/// An accept error that belongs to one incoming connection (aborted or reset
+/// before it was accepted, or an interrupted call): the listener is fine, so
+/// retry at once.
+fn accept_error_is_per_connection(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::Interrupted
+    )
+}
+
 /// Background accept loop for a `listen`ing socket. Factored out of the `listen`
 /// closure so it can be unit-tested directly.
 ///
@@ -919,6 +996,7 @@ async fn run_accept_loop(
     handshake_timeout: std::time::Duration,
 ) {
     info!("TCP accept loop started for listener={}", listener_id);
+    let mut backoff = AcceptBackoff::default();
 
     loop {
         tokio::select! {
@@ -929,6 +1007,12 @@ async fn run_accept_loop(
             result = listener.accept() => {
                 match result {
                     Ok((tcp_stream, peer_addr)) => {
+                        if let Some((errors, took)) = backoff.succeeded(std::time::Instant::now()) {
+                            warn!(
+                                "TCP accept recovered on listener={} after {} errors in {:?}",
+                                listener_id, errors, took
+                            );
+                        }
                         // Assign the conn id here (a cheap atomic bump) so the
                         // "accepted" log stays in accept order, then hand the rest
                         // off to a detached task and immediately loop back to
@@ -951,8 +1035,30 @@ async fn run_accept_loop(
                             handshake_timeout,
                         ));
                     }
+                    Err(e) if accept_error_is_per_connection(&e) => {
+                        debug!("TCP accept on listener={}: one connection failed: {}", listener_id, e);
+                    }
                     Err(e) => {
-                        error!("TCP accept error on listener={}: {}", listener_id, e);
+                        st.accept_errors.fetch_add(1, Ordering::Relaxed);
+                        let (delay, note) = backoff.failed(std::time::Instant::now());
+                        match note {
+                            AcceptNote::Started => error!(
+                                "TCP accept error on listener={}: {}; backing off (up to {:?} between tries) until an accept succeeds",
+                                listener_id, e, ACCEPT_BACKOFF_MAX
+                            ),
+                            AcceptNote::Ongoing => error!(
+                                "TCP accept still failing on listener={}: {} ({} errors so far)",
+                                listener_id, e, backoff.errors
+                            ),
+                            AcceptNote::Quiet => {}
+                        }
+                        tokio::select! {
+                            _ = cancel_token.cancelled() => {
+                                info!("TCP accept loop cancelled for listener={}", listener_id);
+                                break;
+                            }
+                            _ = tokio::time::sleep(delay) => {}
+                        }
                     }
                 }
             }
@@ -4481,5 +4587,144 @@ mod child_config_tests {
             ))
             .expect_err("refused");
         assert!(e.contains("max_connections"), "{e}");
+    }
+
+    /// 0289: the backoff doubles from 10 ms to a 1 s cap, logs an episode's first
+    /// error and then at most a reminder a minute, and reports the episode's
+    /// count when an accept succeeds, starting over after.
+    #[test]
+    fn accept_backoff_doubles_to_a_cap_and_logs_once_per_episode() {
+        let mut b = AcceptBackoff::default();
+        let t0 = std::time::Instant::now();
+        let mut delays = Vec::new();
+        let mut notes = Vec::new();
+        for i in 0..10u64 {
+            let (d, note) = b.failed(t0 + std::time::Duration::from_millis(i));
+            delays.push(d.as_millis());
+            notes.push(note);
+        }
+        assert_eq!(
+            delays,
+            vec![10, 20, 40, 80, 160, 320, 640, 1000, 1000, 1000]
+        );
+        assert_eq!(notes[0], AcceptNote::Started);
+        assert!(
+            notes[1..].iter().all(|n| *n == AcceptNote::Quiet),
+            "{notes:?}"
+        );
+        // a minute on, one reminder, then quiet again
+        let later = t0 + ACCEPT_ERROR_NOTE_EVERY + std::time::Duration::from_secs(1);
+        assert_eq!(b.failed(later).1, AcceptNote::Ongoing);
+        assert_eq!(b.failed(later).1, AcceptNote::Quiet);
+        let (errors, _) = b.succeeded(later).expect("an episode was running");
+        assert_eq!(errors, 12);
+        // a fresh episode starts from the bottom, and a success with none is quiet
+        assert!(b.succeeded(later).is_none());
+        assert_eq!(b.failed(later), (ACCEPT_BACKOFF_FIRST, AcceptNote::Started));
+        // per-connection failures don't back off
+        assert!(accept_error_is_per_connection(&std::io::Error::from(
+            std::io::ErrorKind::ConnectionAborted
+        )));
+        assert!(!accept_error_is_per_connection(
+            &std::io::Error::from_raw_os_error(libc::EMFILE)
+        ));
+    }
+
+    /// 0289: out of file descriptors, the accept loop backs off instead of
+    /// spinning, and accepts again once descriptors free up. RLIMIT_NOFILE is
+    /// the whole process's, so the test re-runs itself alone in a child process
+    /// and lowers it there.
+    #[test]
+    fn accept_loop_backs_off_when_out_of_descriptors() {
+        const CHILD: &str = "THEATER_TCP_FD_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // this test's name as the harness filters it: its module path, less the crate
+            let module = module_path!().split_once("::").map_or("", |(_, m)| m);
+            let name = format!("{module}::accept_loop_backs_off_when_out_of_descriptors");
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([name.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).to_string()
+                + &String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "child: {text}");
+            assert!(text.contains("1 passed"), "the child ran no test: {text}");
+            return;
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let st = Arc::new(SharedTcpState::new(None, None));
+            let (op_tx, mut op_rx) = tokio::sync::mpsc::channel::<theater::ActorOperation>(64);
+            let (info_tx, _info_rx) = tokio::sync::mpsc::channel(4);
+            let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::channel(4);
+            let actor_handle = ActorHandle::new(op_tx, info_tx, ctrl_tx);
+            let served = Arc::new(AtomicU64::new(0));
+            let served_t = served.clone();
+            tokio::spawn(async move {
+                while let Some(op) = op_rx.recv().await {
+                    let theater::ActorOperation::CallFunctionPack { response_tx, .. } = op;
+                    served_t.fetch_add(1, Ordering::Relaxed);
+                    let _ = response_tx.send(Ok(vec![]));
+                }
+            });
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            // clients first, while descriptors are free: the kernel completes
+            // their handshakes, and they wait in the backlog to be accepted
+            let clients: Vec<std::net::TcpStream> = (0..3)
+                .map(|_| std::net::TcpStream::connect(addr).unwrap())
+                .collect();
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            assert_eq!(
+                unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+                0
+            );
+            let saved = limit;
+            // now no new descriptor can be opened: every accept fails, EMFILE
+            limit.rlim_cur = 1;
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+            let cancel = CancellationToken::new();
+            tokio::spawn(run_accept_loop(
+                listener,
+                1,
+                addr.to_string().into(),
+                cancel.clone(),
+                Arc::new(None),
+                st.clone(),
+                TheaterId::generate(),
+                actor_handle,
+                TLS_HANDSHAKE_TIMEOUT,
+            ));
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            let errors = st.accept_errors.load(Ordering::Relaxed);
+            // with backoff: 10+20+40+...+640 ms, then 1 s steps, so about 8 tries
+            // in 1.5 s; without it, millions
+            assert!(
+                (1..=20).contains(&errors),
+                "{errors} accept errors in 1.5 s"
+            );
+            assert_eq!(served.load(Ordering::Relaxed), 0);
+            // descriptors back: the waiting clients are accepted within a backoff step
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &saved) }, 0);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while served.load(Ordering::Relaxed) < 3 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "accepted {} of 3 after descriptors freed",
+                    served.load(Ordering::Relaxed)
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            cancel.cancel();
+            drop(clients);
+        });
     }
 }

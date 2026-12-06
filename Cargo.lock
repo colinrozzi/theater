@@ -3064,6 +3064,7 @@ name = "theater-handler-tcp"
 version = "0.3.23"
 dependencies = [
  "anyhow",
+ "libc",
  "rcgen",
  "rustls 0.23.40",
  "rustls-pemfile 2.2.0",
