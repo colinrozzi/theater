@@ -25,11 +25,24 @@ fn name(n: &str) -> Value {
 }
 
 /// A host template over a fresh key directory.
-fn host() -> (tempfile::TempDir, KeysHandler) {
+fn template() -> (tempfile::TempDir, KeysHandler) {
     let dir = tempfile::tempdir().unwrap();
     let keys = KeysHandler::new(KeysHandlerConfig {
         dir: Some(dir.path().join("keys")),
     });
+    (dir, keys)
+}
+
+/// An actor granted every key (`keys = ["*"]`) over a fresh key directory.
+fn host() -> (tempfile::TempDir, KeysHandler) {
+    let (dir, template) = template();
+    let every = Grant::Some(vec!["*".to_string()]);
+    let keys = KeysHandler {
+        uses: every.clone(),
+        delegates: every,
+        from_block: true,
+        ..template
+    };
     (dir, keys)
 }
 
@@ -96,7 +109,8 @@ fn prefix_coverage_is_exact() {
 
     let spawner = |grant: &[&str]| KeysHandler {
         dir: None,
-        grant: Grant::Some(grant.iter().map(|g| g.to_string()).collect()),
+        uses: Grant::Some(grant.iter().map(|g| g.to_string()).collect()),
+        delegates: Grant::Some(grant.iter().map(|g| g.to_string()).collect()),
         from_block: true,
     };
     assert!(spawner(&["a*"])
@@ -165,10 +179,29 @@ fn granted(result: &Value) -> bool {
 
 #[tokio::test]
 async fn no_block_no_keys_for_host_started_and_spawned_actors() {
-    let (_dir, template) = host();
-    ok_string(call(&template, "key-new", &name("a")));
+    let (dir, template) = template();
+    let maker = KeysHandler::new(KeysHandlerConfig {
+        dir: Some(dir.path().join("keys")),
+    });
+    let maker = KeysHandler {
+        uses: Grant::Some(vec!["a".into()]),
+        ..maker
+    };
+    ok_string(call(&maker, "key-new", &name("a")));
     let mut host = HandlerRegistry::new();
     host.register(template);
+
+    // Fail closed: the host's own copies (get_handlers, as an actor's setup
+    // calls it, with no clone_with_configs and so no set_permissions) can
+    // sign nothing and make nothing (lux, PR 277).
+    let sign = tuple(vec![name("a"), data(b"m")]);
+    assert!(!granted(&call_through(&host, "sign", sign.clone()).await));
+    assert!(!granted(&call_through(&host, "public", name("a")).await));
+    let made = call_through(&host, "key-new", name("b")).await;
+    assert!(
+        matches!(&made, Value::Result { value: Err(e), .. } if **e == name("key 'b' is not granted to this actor")),
+        "{made:?}"
+    );
 
     // Host-started: with a block, the key; without one, nothing (wisp-crypto
     // gave every key here).
@@ -258,7 +291,8 @@ fn sign_verifies_and_list_shows_granted_ed25519_names() {
         .unwrap();
 
     let narrowed = KeysHandler {
-        grant: Grant::Some(vec!["id.*".into()]),
+        uses: Grant::Some(vec!["id.*".into()]),
+        delegates: Grant::Some(vec!["id.*".into()]),
         from_block: true,
         ..keys.clone()
     };

@@ -73,11 +73,11 @@ struct KeyGrant {
     keys: Vec<String>,
 }
 
-/// Which keys an instance may use.
+/// A set of keys: every key, or the names and prefixes listed.
 #[derive(Debug, Clone, PartialEq)]
 enum Grant {
-    /// The host's template: every key, but an actor made from it without a
-    /// block gets none.
+    /// Every key. Only ever what the host's template may delegate, never what
+    /// an instance may use.
     Root,
     /// Exact names and `prefix*` entries.
     Some(Vec<String>),
@@ -94,10 +94,18 @@ impl Grant {
 
 /// The key handler. Registered once by the host as a template with
 /// [`KeysHandler::new`]; each actor gets an instance with its own grant.
+///
+/// What an instance may use and what it may grant a child are kept apart, so
+/// the grant fails closed (lux, PR 277): the host's template may grant every
+/// key but use none, and every copy of it is the same, so an instance that
+/// reaches an actor by any path but a block can sign nothing.
 #[derive(Clone)]
 pub struct KeysHandler {
     dir: Option<PathBuf>,
-    grant: Grant,
+    /// The keys this instance's verbs may use.
+    uses: Grant,
+    /// The keys a child's block may name.
+    delegates: Grant,
     /// Whether this instance came from a `[[handler]]` block. An instance made
     /// without one is a plain copy (the registry copies an actor's handlers to
     /// run it and to give its children theirs) until `set_permissions` says it
@@ -110,7 +118,8 @@ impl KeysHandler {
     pub fn new(config: KeysHandlerConfig) -> Self {
         Self {
             dir: config.dir,
-            grant: Grant::Root,
+            uses: Grant::Some(Vec::new()),
+            delegates: Grant::Root,
             from_block: false,
         }
     }
@@ -119,9 +128,9 @@ impl KeysHandler {
         vec![keys_interface()]
     }
 
-    /// A block's keys, checked: each entry well formed and covered by this
-    /// instance's grant (the spawner's, or the host's for a root actor). The
-    /// error names the first entry that isn't.
+    /// A block's keys, checked: each entry well formed and covered by what
+    /// this instance may delegate (the spawner's keys, or every key for the
+    /// host's template). The error names the first entry that isn't.
     fn block_grant(&self, config: &HandlerConfig) -> Result<Vec<String>, String> {
         let KeyGrant { keys } = config.parse().map_err(|error| format!("{error}"))?;
         for entry in &keys {
@@ -131,7 +140,7 @@ impl KeysHandler {
                      starting with .), optionally ending in *"
                 ));
             }
-            if !self.grant.allows(entry) {
+            if !self.delegates.allows(entry) {
                 return Err(format!("keys: '{entry}' is not in the spawner's keys"));
             }
         }
@@ -281,7 +290,7 @@ impl KeysHandler {
                 "bad key name '{name}': use 1-64 of A-Z a-z 0-9 . _ -, not starting with ."
             ));
         }
-        if !self.grant.allows(name) {
+        if !self.uses.allows(name) {
             return Err(format!("key '{name}' is not granted to this actor"));
         }
         Ok(dir.join(format!("{name}.{}", kind.suffix())))
@@ -376,7 +385,7 @@ impl KeysHandler {
                 .to_str()
                 .and_then(|file| file.strip_suffix(".key"))
             {
-                if valid_name(name) && self.grant.allows(name) {
+                if valid_name(name) && self.uses.allows(name) {
                     names.push(name.to_string());
                 }
             }
@@ -626,11 +635,15 @@ impl Handler for KeysHandler {
             // A block this instance doesn't cover (only a caller skipping
             // check_child_config could pass one) or a malformed one grants
             // nothing, never more.
-            Some(config) => KeysHandler {
-                dir: self.dir.clone(),
-                grant: Grant::Some(self.block_grant(config).unwrap_or_default()),
-                from_block: true,
-            },
+            Some(config) => {
+                let keys = Grant::Some(self.block_grant(config).unwrap_or_default());
+                KeysHandler {
+                    dir: self.dir.clone(),
+                    uses: keys.clone(),
+                    delegates: keys,
+                    from_block: true,
+                }
+            }
             None => KeysHandler {
                 from_block: false,
                 ..self.clone()
@@ -643,10 +656,14 @@ impl Handler for KeysHandler {
     /// `clone_with_configs` (for an actor the host starts and, through
     /// `narrow_with_configs`, for one another actor spawns), and never for the
     /// copies the registry makes to run an actor. So here an instance without
-    /// a block is an actor's with no block: it gets no keys.
+    /// a block is an actor's with no block: it may use and grant no keys,
+    /// rather than inherit its spawner's. A path that skipped this call would
+    /// leave a spawned child its spawner's keys, never more, and a host-started
+    /// actor none (the template uses none).
     fn set_permissions(&mut self, _permissions: Option<&HandlerPermission>) {
         if !self.from_block {
-            self.grant = Grant::Some(Vec::new());
+            self.uses = Grant::Some(Vec::new());
+            self.delegates = Grant::Some(Vec::new());
         }
     }
 

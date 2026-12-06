@@ -306,12 +306,16 @@ Paths are under `crates/`; "rt" is `theater/src/theater_runtime.rs`.
   so `"10.0.0.1"` also admits `10.0.0.10` (`theater-handler-udp/src/lib.rs:505`).
 - **keys: no block, no keys** (2026-12-06). Unlike the handlers above, a
   left-out `keys` block is not inherited: an actor with none, host-started
-  or spawned, may use no key. `create_instance(None)` can't tell an actor
+  or spawned, may use no key. An instance keeps what it may use apart from
+  what it may grant a child: the host's template may grant every key but use
+  none, and so may every copy of it, so the grant fails closed. A block sets
+  both to its entries. `create_instance(None)` can't tell a spawned actor
   with no block from the copies the registry makes to run an actor
   (`get_handlers`, `actor/runtime.rs:273`) and to give its children theirs
-  (`theater_runtime.rs:1346`), so the instance clears its grant in
+  (`theater_runtime.rs:1346`), so such an instance clears both in
   `set_permissions`, which only `clone_with_configs` calls (once per actor,
-  `handler/mod.rs:205`). The key directory is the host's
+  `handler/mod.rs:205`); a path that skipped it would leave a child its
+  spawner's keys, never more. The key directory is the host's
   (`StandardHandlers::key_dir`); keep it outside every actor's filesystem
   root, by path text too, since the handler can't see other grants. What
   the chain holds: every call's input and output, so key names, signed
