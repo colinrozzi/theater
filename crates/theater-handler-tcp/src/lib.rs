@@ -116,6 +116,22 @@ pub struct TcpHandlerConfig {
     /// so it is an inactivity timeout, not an absolute connection lifetime.
     #[serde(default)]
     pub idle_timeout_secs: Option<u64>,
+    /// Deadline for `connect()` to establish the TCP connection, in seconds.
+    /// `None` (default) is `CONNECT_TIMEOUT` (10 s); `0` is no deadline. Without
+    /// one, a peer that never answers the SYN holds the calling actor until
+    /// the kernel gives up (minutes). The TLS handshake that may follow has its
+    /// own deadline, `client_handshake_timeout_secs`. Per actor: it only
+    /// bounds how long this actor waits.
+    #[serde(default)]
+    pub connect_timeout_secs: Option<u64>,
+    /// Deadline for the client TLS handshake, in seconds: the one `connect()`
+    /// does when `client_tls.auto_handshake` is set, and `upgrade-to-tls-client`.
+    /// `None` (default) is `TLS_HANDSHAKE_TIMEOUT` (10 s, the server side's);
+    /// `0` is no deadline. Without one, a server that accepts and then says
+    /// nothing holds the calling actor indefinitely. A handshake that misses
+    /// it closes the connection. Per actor, like `connect_timeout_secs`.
+    #[serde(default)]
+    pub client_handshake_timeout_secs: Option<u64>,
 }
 
 /// Split `"host:port"`, `"[v6]:port"`, `"host"` or `"[v6]"` into host and
@@ -194,7 +210,9 @@ impl TcpHandlerConfig {
     /// `idle_timeout_secs` (set on state every tcp actor shares) unset or the
     /// spawner's; TLS cert, key and ca_cert (host files) only the spawner's
     /// own; `skip_verify` only if the spawner skips too. A child may drop
-    /// either TLS block.
+    /// either TLS block, and set `connect_timeout_secs` and
+    /// `client_handshake_timeout_secs` to anything (they bound only its own
+    /// waits).
     fn check_child(&self, child: &Self) -> Result<(), String> {
         check_child_addresses(
             "allowed_listen",
@@ -323,6 +341,58 @@ use theater::pack_bridge::{
 /// loop itself), so a slow-loris or malformed client can only pin its own task,
 /// and only until this deadline fires.
 const TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Default deadline for an outbound `connect()` (`connect_timeout_secs`).
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A configured deadline in seconds: `None` is `default`, `0` is none.
+fn deadline_secs(secs: Option<u64>, default: std::time::Duration) -> Option<std::time::Duration> {
+    match secs {
+        None => Some(default),
+        Some(0) => None,
+        Some(s) => Some(std::time::Duration::from_secs(s)),
+    }
+}
+
+/// Open a TCP connection to `address`, giving up after `deadline` (if any).
+async fn connect_within(
+    address: &str,
+    deadline: Option<std::time::Duration>,
+) -> Result<TcpStream, String> {
+    let connect = TcpStream::connect(address);
+    match deadline {
+        None => connect.await.map_err(|e| e.to_string()),
+        Some(d) => match tokio::time::timeout(d, connect).await {
+            Ok(r) => r.map_err(|e| e.to_string()),
+            Err(_) => Err(format!(
+                "timeout: connect to {} not done within {}ms",
+                address,
+                d.as_millis()
+            )),
+        },
+    }
+}
+
+/// The client side of a TLS handshake over `tcp`, giving up after `deadline`
+/// (if any). On any error `tcp` is dropped, which closes the connection.
+async fn client_handshake_within(
+    connector: &tokio_rustls::TlsConnector,
+    server_name: rustls::pki_types::ServerName<'static>,
+    tcp: TcpStream,
+    deadline: Option<std::time::Duration>,
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
+    let handshake = connector.connect(server_name, tcp);
+    match deadline {
+        None => handshake.await.map_err(|e| e.to_string()),
+        Some(d) => match tokio::time::timeout(d, handshake).await {
+            Ok(r) => r.map_err(|e| e.to_string()),
+            Err(_) => Err(format!(
+                "timeout: TLS handshake not done within {}ms; connection closed",
+                d.as_millis()
+            )),
+        },
+    }
+}
 
 // ============================================================================
 // Interface Declarations
@@ -1514,6 +1584,7 @@ impl Handler for TcpHandler {
         let allowed_connect_list = self.config.allowed_connect.clone();
         let aid_connect = actor_id_for_closures;
         let tls_for_connect = self.tls_context.clone();
+        let connect_deadline = deadline_secs(self.config.connect_timeout_secs, CONNECT_TIMEOUT);
 
         let st_listen = state.clone();
         let allowed_listen_list = self.config.allowed_listen.clone();
@@ -1590,9 +1661,9 @@ impl Handler for TcpHandler {
                     st.check_connection_limit().await?;
                     debug!("tcp connect to {}", address);
 
-                    let tcp_stream = TcpStream::connect(&address)
+                    let tcp_stream = connect_within(&address, connect_deadline)
                         .await
-                        .map_err(|e| Value::String(e.to_string()))?;
+                        .map_err(Value::String)?;
 
                     let peer_addr = tcp_stream
                         .peer_addr()
@@ -1608,33 +1679,36 @@ impl Handler for TcpHandler {
                         .as_ref()
                         .map(|c| c.client_auto_handshake)
                         .unwrap_or(true);
-                    let unified_stream =
-                        if !auto_handshake {
-                            UnifiedStream::Plain(tcp_stream)
-                        } else if let Some(ref ctx) = *tls_ctx {
-                            if let Some(ref connector) = ctx.client_connector {
-                                // Extract hostname from address for SNI
-                                let server_name = tls::parse_server_name(
-                                    address.split(':').next().unwrap_or(&address),
-                                )
-                                .map_err(|e| Value::String(e.to_string()))?;
+                    let unified_stream = if !auto_handshake {
+                        UnifiedStream::Plain(tcp_stream)
+                    } else if let Some(ref ctx) = *tls_ctx {
+                        if let Some(ref connector) = ctx.client_connector {
+                            // Extract hostname from address for SNI
+                            let server_name = tls::parse_server_name(
+                                address.split(':').next().unwrap_or(&address),
+                            )
+                            .map_err(|e| Value::String(e.to_string()))?;
 
-                                debug!(
-                                    "tcp connect: performing TLS handshake with SNI {:?}",
-                                    server_name
-                                );
-                                let tls_stream =
-                                    connector.connect(server_name, tcp_stream).await.map_err(
-                                        |e| Value::String(format!("TLS handshake failed: {}", e)),
-                                    )?;
-                                info!("tcp connect: TLS handshake complete");
-                                UnifiedStream::ClientTls(tls_stream)
-                            } else {
-                                UnifiedStream::Plain(tcp_stream)
-                            }
+                            debug!(
+                                "tcp connect: performing TLS handshake with SNI {:?}",
+                                server_name
+                            );
+                            let tls_stream = client_handshake_within(
+                                connector,
+                                server_name,
+                                tcp_stream,
+                                ctx.client_handshake_timeout,
+                            )
+                            .await
+                            .map_err(|e| Value::String(format!("TLS handshake failed: {}", e)))?;
+                            info!("tcp connect: TLS handshake complete");
+                            UnifiedStream::ClientTls(tls_stream)
                         } else {
                             UnifiedStream::Plain(tcp_stream)
-                        };
+                        }
+                    } else {
+                        UnifiedStream::Plain(tcp_stream)
+                    };
 
                     let id = st.next_id();
                     st.connections.lock().await.insert(
@@ -2627,9 +2701,9 @@ impl Handler for TcpHandler {
                     let (conn_id_str, server_name_str) = parse_two_strings(&input)?;
                     let conn_id = string_to_id(&conn_id_str)?;
 
-                    let connector = match tls_ctx.as_ref() {
+                    let (connector, handshake_deadline) = match tls_ctx.as_ref() {
                         Some(ctx) => match &ctx.client_connector {
-                            Some(c) => c.clone(),
+                            Some(c) => (c.clone(), ctx.client_handshake_timeout),
                             None => {
                                 return Err(Value::String(
                                     "client_tls not configured on this handler".into(),
@@ -2705,7 +2779,17 @@ impl Handler for TcpHandler {
                         }
                     };
 
-                    let tls_stream = match connector.connect(server_name, tcp).await {
+                    // The connection's lock is held throughout, so the deadline
+                    // also bounds how long its other callers wait. On a miss
+                    // the stream is dropped and the connection stays Closed.
+                    let tls_stream = match client_handshake_within(
+                        &connector,
+                        server_name,
+                        tcp,
+                        handshake_deadline,
+                    )
+                    .await
+                    {
                         Ok(s) => s,
                         Err(e) => {
                             return Err(Value::String(format!(
@@ -3508,6 +3592,100 @@ mod tests {
         (acceptor, connector)
     }
 
+    /// `connect_timeout_secs` and `client_handshake_timeout_secs`: unset is the
+    /// default, `0` is no deadline, anything else is that many seconds.
+    #[test]
+    fn deadline_secs_reads_unset_zero_and_seconds() {
+        assert_eq!(deadline_secs(None, CONNECT_TIMEOUT), Some(CONNECT_TIMEOUT));
+        assert_eq!(deadline_secs(Some(0), CONNECT_TIMEOUT), None);
+        assert_eq!(
+            deadline_secs(Some(3), CONNECT_TIMEOUT),
+            Some(Duration::from_secs(3))
+        );
+    }
+
+    /// A peer that never answers the SYN: a listener with a backlog of 0 that
+    /// never accepts. Once its queue is full the kernel drops further SYNs, so a
+    /// connect stalls, and `connect_within` must give up at its deadline rather
+    /// than wait for the kernel's retries (minutes) (0303).
+    #[tokio::test]
+    async fn connect_gives_up_on_a_peer_that_never_answers() {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(0).unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        const DEADLINE: Duration = Duration::from_millis(300);
+
+        // Fill the accept queue (it holds one or two); keep those connections.
+        let mut held = Vec::new();
+        let mut stalled = None;
+        for _ in 0..16 {
+            let t0 = Instant::now();
+            match connect_within(&addr, Some(DEADLINE)).await {
+                Ok(s) => held.push(s),
+                Err(e) => {
+                    stalled = Some((e, t0.elapsed()));
+                    break;
+                }
+            }
+        }
+        let (e, took) = stalled.expect("the accept queue never filled");
+        assert!(
+            e.starts_with("timeout: connect to"),
+            "unexpected error: {e}"
+        );
+        assert!(took >= DEADLINE, "gave up early, after {took:?}");
+        assert!(
+            took < Duration::from_secs(3),
+            "gave up late, after {took:?}"
+        );
+        drop(listener);
+    }
+
+    /// A server that accepts the TCP connection and then says nothing: the
+    /// client handshake must give up at its deadline, dropping (closing) the
+    /// connection, rather than hold the caller indefinitely (0303).
+    #[tokio::test]
+    async fn client_handshake_gives_up_on_a_silent_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            // Say nothing; return when the client closes (read 0) or errors.
+            let mut buf = [0u8; 1024];
+            loop {
+                match tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => continue,
+                }
+            }
+        });
+        let (_acceptor, connector) = test_tls_pair();
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        const DEADLINE: Duration = Duration::from_millis(300);
+        let t0 = Instant::now();
+        let r = client_handshake_within(&connector, name, tcp, Some(DEADLINE)).await;
+        let took = t0.elapsed();
+        let Err(e) = r else {
+            panic!("a silent server's handshake succeeded");
+        };
+        assert!(
+            e.starts_with("timeout: TLS handshake"),
+            "unexpected error: {e}"
+        );
+        assert!(took >= DEADLINE, "gave up early, after {took:?}");
+        assert!(
+            took < Duration::from_secs(3),
+            "gave up late, after {took:?}"
+        );
+        // The connection was dropped: the silent server sees it close.
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("the connection stayed open after the deadline")
+            .unwrap();
+    }
+
     /// A stalling TLS client (opens the TCP connection but never sends a
     /// ClientHello) must NOT wedge the accept loop: a well-behaved client that
     /// connects afterward is still accepted and served promptly, and the bad
@@ -3527,6 +3705,7 @@ mod tests {
             server_acceptor: Some(acceptor),
             client_auto_handshake: true,
             server_auto_handshake: true,
+            client_handshake_timeout: None,
         }));
 
         let st = Arc::new(SharedTcpState::new(None, None));
