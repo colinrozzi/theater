@@ -27,5 +27,6 @@ rustls-pemfile = "2"
 webpki-roots = "0.26"
 
 [dev-dependencies]
+libc = "0.2"   # setrlimit, for the out-of-descriptors accept test (0289)
 rcgen = "0.13"
 tracing-subscriber.workspace = true
