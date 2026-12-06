@@ -268,6 +268,8 @@ Paths are under `crates/`; "rt" is `theater/src/theater_runtime.rs`.
   `max_connections` no higher, `listen` and `idle_timeout_secs` unset or the
   spawner's, TLS `cert`/`key`/`ca_cert` only the spawner's own files and
   `skip_verify` only if the spawner skips (`theater-handler-tcp/src/lib.rs:188`);
+  keys requires each `keys` entry (a key name or `prefix*`) to be covered
+  by the spawner's (`theater-handler-keys/src/lib.rs`, `block_grant`);
   podman refuses any setting (`theater-handler-podman/src/lib.rs:73`);
   terminal requires the spawner's `raw_mode`
   (`theater-handler-terminal/src/lib.rs:208`). A replay block's `chain`
@@ -302,6 +304,25 @@ Paths are under `crates/`; "rt" is `theater/src/theater_runtime.rs`.
   connect (minutes), or forever in the handshake.
   udp's peer check is a string prefix,
   so `"10.0.0.1"` also admits `10.0.0.10` (`theater-handler-udp/src/lib.rs:505`).
+- **keys: no block, no keys** (2026-12-06). Unlike the handlers above, a
+  left-out `keys` block is not inherited: an actor with none, host-started
+  or spawned, may use no key. An instance keeps what it may use apart from
+  what it may grant a child: the host's template may grant every key but use
+  none, and so may every copy of it, so the grant fails closed. A block sets
+  both to its entries. `create_instance(None)` can't tell a spawned actor
+  with no block from the copies the registry makes to run an actor
+  (`get_handlers`, `actor/runtime.rs:273`) and to give its children theirs
+  (`theater_runtime.rs:1346`), so such an instance clears both in
+  `set_permissions`, which only `clone_with_configs` calls (once per actor,
+  `handler/mod.rs:205`); a path that skipped it would leave a child its
+  spawner's keys, never more. The key directory is the host's
+  (`StandardHandlers::key_dir`); keep it outside every actor's filesystem
+  root, by path text too, since the handler can't see other grants. What
+  the chain holds: every call's input and output, so key names, signed
+  data, signatures, public keys, sealed boxes and what `open` returns. A
+  sealed event's plaintext is therefore readable by anyone who can read the
+  opening actor's chain. Never a key or an ephemeral secret
+  (`no_key_or_ephemeral_secret_is_ever_recorded`).
 - **A transfer needs the capability on the receiving side** (ticket 0076,
   2026-11-07). Each actor's process and tcp handler records what that actor
   may hold in the state the handler shares across actors when its host

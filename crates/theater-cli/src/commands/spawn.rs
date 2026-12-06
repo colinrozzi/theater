@@ -161,6 +161,7 @@ async fn run(args: &SpawnArgs, ctx: &CommandContext, call_init: bool) -> Result<
         &theater_stage::StandardHandlers {
             show_actor_logs: !args.no_actor_logs,
             resource_cache: resource_cache.clone(),
+            ..Default::default()
         },
     );
 
