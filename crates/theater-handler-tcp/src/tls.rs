@@ -6,6 +6,7 @@
 use crate::{ClientTlsConfig, ServerTlsConfig, TcpHandlerConfig};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
@@ -131,7 +132,24 @@ impl TlsContext {
 }
 
 /// Build a TLS connector for client connections.
-fn build_client_connector(config: &ClientTlsConfig) -> Result<TlsConnector, TlsError> {
+pub(crate) fn build_client_connector(config: &ClientTlsConfig) -> Result<TlsConnector, TlsError> {
+    if let Some(ref pin) = config.pin_sha256 {
+        if config.skip_verify || config.ca_cert.is_some() {
+            return Err(TlsError::ConfigBuild(
+                "pin_sha256 can't be combined with skip_verify or ca_cert".into(),
+            ));
+        }
+        let pin = parse_pin(pin)?;
+        info!("TLS client trusts one pinned certificate");
+        let builder = ClientConfig::builder();
+        let provider = builder.crypto_provider().clone();
+        let client_config = builder
+            .dangerous() // a custom verifier: the pin, and nothing else, decides
+            .with_custom_certificate_verifier(Arc::new(PinnedVerifier { pin, provider }))
+            .with_no_client_auth();
+        return Ok(TlsConnector::from(Arc::new(client_config)));
+    }
+
     let mut root_store = RootCertStore::empty();
 
     // Add custom CA certificate if provided
@@ -245,6 +263,89 @@ pub fn parse_server_name(name: &str) -> Result<ServerName<'static>, TlsError> {
         .map_err(|_| TlsError::ConfigBuild(format!("Invalid server name: {}", name)))
 }
 
+/// A pin as written in the config: 64 hex (either case) -> its 32 bytes.
+fn parse_pin(pin: &str) -> Result<[u8; 32], TlsError> {
+    let bad = || TlsError::ConfigBuild("pin_sha256 must be 64 hex characters".into());
+    if pin.len() != 64 {
+        return Err(bad());
+    }
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(pin.get(2 * i..2 * i + 2).ok_or_else(bad)?, 16)
+            .map_err(|_| bad())?;
+    }
+    Ok(out)
+}
+
+/// Trusts the one certificate whose DER hashes to the pin (compared in
+/// constant time). The handshake signature is still checked against that
+/// certificate's key with the provider's algorithms, so only the holder of
+/// its private key passes. Name, address and expiry checks are skipped on
+/// purpose: the pin names the certificate exactly.
+#[derive(Debug)]
+pub(crate) struct PinnedVerifier {
+    pin: [u8; 32],
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for PinnedVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let got = Sha256::digest(end_entity.as_ref());
+        let diff = got
+            .iter()
+            .zip(self.pin.iter())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+        if diff == 0 {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General(
+                "the server's certificate doesn't match the pin".into(),
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
 /// A certificate verifier that accepts any certificate (DANGEROUS!).
 ///
 /// This is only used when `skip_verify` is enabled in the client config,
@@ -316,6 +417,7 @@ mod tests {
                 enabled: false,
                 ca_cert: None,
                 skip_verify: false,
+                pin_sha256: None,
                 auto_handshake: true,
             }),
             server_tls: None,
@@ -323,6 +425,134 @@ mod tests {
         };
         let ctx = TlsContext::from_config(&config).unwrap();
         assert!(ctx.is_none());
+    }
+
+    fn pinned(pin: &str) -> ClientTlsConfig {
+        ClientTlsConfig {
+            enabled: true,
+            ca_cert: None,
+            skip_verify: false,
+            pin_sha256: Some(pin.to_string()),
+            auto_handshake: true,
+        }
+    }
+
+    fn sha256_hex(der: &[u8]) -> String {
+        Sha256::digest(der)
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect()
+    }
+
+    /// Serves `cert` signing the handshake with `key` (not checked to match,
+    /// so a test can present a certificate it doesn't hold the key for).
+    #[derive(Debug)]
+    struct Fixed(Arc<rustls::sign::CertifiedKey>);
+    impl rustls::server::ResolvesServerCert for Fixed {
+        fn resolve(
+            &self,
+            _: rustls::server::ClientHello<'_>,
+        ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            Some(self.0.clone())
+        }
+    }
+
+    /// One TLS handshake: a server with `cert` and `key`, the client `config`.
+    async fn handshake(
+        cert: &rcgen::CertifiedKey,
+        key: &rcgen::KeyPair,
+        config: &ClientTlsConfig,
+    ) -> Result<(), String> {
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+        let signer = provider
+            .key_provider
+            .load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                key.serialize_der(),
+            )))
+            .unwrap();
+        let certified = rustls::sign::CertifiedKey::new(
+            vec![CertificateDer::from(cert.cert.der().to_vec())],
+            signer,
+        );
+        let server = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(Fixed(Arc::new(certified))));
+        let acceptor = TlsAcceptor::from(Arc::new(server));
+        let connector = build_client_connector(config).map_err(|e| e.to_string())?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let _ = acceptor.accept(sock).await;
+        });
+        let sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        // the name is not what decides: a pinned client takes any name, here an IP
+        let r = connector
+            .connect(ServerName::try_from("127.0.0.1").unwrap(), sock)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        srv.abort();
+        r
+    }
+
+    #[tokio::test]
+    async fn pinned_client_takes_only_its_certificate() {
+        let a = rcgen::generate_simple_self_signed(vec!["server2".to_string()]).unwrap();
+        let b = rcgen::generate_simple_self_signed(vec!["server2".to_string()]).unwrap();
+        let pin = sha256_hex(a.cert.der());
+        // the pinned certificate, with its key: connects (name and address don't match it)
+        handshake(&a, &a.key_pair, &pinned(&pin))
+            .await
+            .expect("the pinned certificate is refused");
+        handshake(&a, &a.key_pair, &pinned(&pin.to_uppercase()))
+            .await
+            .expect("an upper-case pin is refused");
+        // another certificate: refused
+        let e = handshake(&b, &b.key_pair, &pinned(&pin))
+            .await
+            .expect_err("another certificate is taken");
+        assert!(e.contains("doesn't match the pin"), "{}", e);
+        // the pinned certificate, but the handshake signed with another key (a copied
+        // certificate without its private key): refused by the signature check
+        handshake(&a, &b.key_pair, &pinned(&pin))
+            .await
+            .expect_err("a copied certificate without its key is taken");
+    }
+
+    #[test]
+    fn pin_config_errors() {
+        let a = rcgen::generate_simple_self_signed(vec!["server2".to_string()]).unwrap();
+        let pin = sha256_hex(a.cert.der());
+        for bad in [
+            "",
+            "abc",
+            &pin[..63],
+            &format!("{}g", &pin[..63]),
+            &format!("{}0", pin),
+        ] {
+            assert!(
+                build_client_connector(&pinned(bad)).is_err(),
+                "pin {:?} accepted",
+                bad
+            );
+        }
+        let mut c = pinned(&pin);
+        c.skip_verify = true;
+        assert!(
+            build_client_connector(&c).is_err(),
+            "pin with skip_verify accepted"
+        );
+        let mut c = pinned(&pin);
+        c.ca_cert = Some("/nonexistent/ca.pem".into());
+        assert!(
+            build_client_connector(&c).is_err(),
+            "pin with ca_cert accepted"
+        );
+        assert!(build_client_connector(&pinned(&pin)).is_ok());
     }
 
     #[test]

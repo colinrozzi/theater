@@ -46,6 +46,7 @@
 //! enabled = true
 //! # ca_cert = "/path/to/ca.pem"  # Optional custom CA
 //! # skip_verify = false          # For development only
+//! # pin_sha256 = "<64 hex>"      # Trust exactly this certificate (self-signed peers)
 //!
 //! [handler.server_tls]
 //! enabled = true
@@ -276,6 +277,13 @@ pub struct ClientTlsConfig {
     /// Skip certificate verification (for development only!)
     #[serde(default)]
     pub skip_verify: bool,
+    /// Trust exactly one certificate: the SHA-256 of its DER, 64 hex. For a
+    /// peer with a self-signed certificate. The handshake signature is still
+    /// checked against that certificate's key; its name, address and expiry
+    /// are not (the pin decides). With `skip_verify` or `ca_cert` it is a
+    /// config error, so no combination falls back to accepting any certificate.
+    #[serde(default)]
+    pub pin_sha256: Option<String>,
     /// Automatically perform a TLS handshake when `connect()` is called.
     /// True (default) keeps the existing behaviour — every outbound connection
     /// is encrypted. Set to false for STARTTLS-style protocols where the
@@ -4272,6 +4280,7 @@ mod child_config_tests {
                 enabled: true,
                 ca_cert: Some("/etc/spawner/ca.pem".into()),
                 skip_verify: false,
+                pin_sha256: None,
                 auto_handshake: true,
             }),
             server_tls: Some(ServerTlsConfig {
@@ -4355,6 +4364,7 @@ mod child_config_tests {
                     enabled: true,
                     ca_cert: None,
                     skip_verify: false,
+                    pin_sha256: None,
                     auto_handshake: true,
                 }),
                 ..Default::default()
