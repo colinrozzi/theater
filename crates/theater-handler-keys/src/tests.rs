@@ -481,6 +481,13 @@ fn no_key_or_ephemeral_secret_is_ever_recorded() {
     run("x25519-public", name("box")).unwrap();
     let sealed = run("seal", tuple(vec![name(&x_public), data(b"m")])).unwrap();
     run("open", tuple(vec![name("box"), sealed])).unwrap();
+    fs::write(dir.join("login.totp"), "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ").unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let code = format!("{:06}", totp_code(b"12345678901234567890", now / 30));
+    run("totp-check", tuple(vec![name("login"), name(&code)])).unwrap();
     assert_eq!(events.len(), VERBS.len());
 
     // The keys' secrets, read from their files: in no form, in no event.
@@ -491,6 +498,11 @@ fn no_key_or_ephemeral_secret_is_ever_recorded() {
     let x_secret =
         from_hex::<32>(fs::read_to_string(dir.join("box.x25519")).unwrap().trim()).unwrap();
     for event in &events {
+        assert_absent(event, b"12345678901234567890", "the totp secret");
+        assert!(
+            !contains(event, b"GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"),
+            "the totp secret as base32"
+        );
         assert_absent(event, &ed_seed, "the ed25519 seed");
         assert_absent(event, &p256_scalar, "the p256 scalar");
         assert!(!contains(event, pem_body.as_bytes()), "the p256 PEM");
@@ -520,6 +532,93 @@ fn no_key_or_ephemeral_secret_is_ever_recorded() {
     let input = tuple(vec![name(&ua_public), name(AUTH), data(b"push")]);
     let event = recorded("webpush-encrypt", &input, &Ok(Value::Bytes(message)));
     assert_absent(&event, &sender.to_bytes(), "webpush's ephemeral secret");
+}
+
+// RFC 6238 appendix B, SHA-1: the ASCII secret "12345678901234567890"; the
+// 8-digit codes there, taken to 6 digits (the last six).
+#[test]
+fn totp_matches_rfc_6238() {
+    let secret = b"12345678901234567890";
+    for (time, code) in [
+        (59u64, 287082u32),
+        (1111111109, 81804),
+        (1111111111, 50471),
+        (1234567890, 5924),
+        (2000000000, 279037),
+    ] {
+        assert_eq!(totp_code(secret, time / 30), code, "at {time}");
+    }
+    // One step of drift either way, never two; the step matched is answered.
+    let now = 1234567890;
+    let step = now / 30;
+    let at = |s: u64| format!("{:06}", totp_code(secret, s));
+    assert_eq!(totp_check_at(secret, &at(step), now), Some(step));
+    assert_eq!(totp_check_at(secret, &at(step - 1), now), Some(step - 1));
+    assert_eq!(totp_check_at(secret, &at(step + 1), now), Some(step + 1));
+    assert_eq!(totp_check_at(secret, &at(step - 2), now), None);
+    assert_eq!(totp_check_at(secret, &at(step + 2), now), None);
+    for bad in ["", "12345", "1234567", "12345a", " 05924"] {
+        assert_eq!(totp_check_at(secret, bad, now), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn base32_reads_authenticator_secrets() {
+    // RFC 4648 section 10.
+    assert_eq!(base32_decode("MZXW6YTBOI======").unwrap(), b"foobar");
+    assert_eq!(base32_decode("mzxw 6ytb oi").unwrap(), b"foobar");
+    assert_eq!(
+        base32_decode("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ").unwrap(),
+        b"12345678901234567890"
+    );
+    assert!(base32_decode("MZXW6YTB0I").is_none()); // a zero is not base32
+}
+
+#[test]
+fn totp_check_through_the_verb() {
+    let (_dir, keys) = host();
+    let dir = keys.dir.clone().unwrap();
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("login.totp"), "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ\n").unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let code = format!("{:06}", totp_code(b"12345678901234567890", now / 30));
+    let got = call(
+        &keys,
+        "totp-check",
+        &tuple(vec![name("login"), name(&code)]),
+    )
+    .unwrap();
+    assert!(matches!(got, Value::U64(step) if step + 1 >= now / 30 && step <= now / 30 + 1));
+    let wrong = format!("{:06}", (code.parse::<u32>().unwrap() + 1) % 1_000_000);
+    assert_eq!(
+        err_string(call(
+            &keys,
+            "totp-check",
+            &tuple(vec![name("login"), name(&wrong)])
+        )),
+        "wrong code"
+    );
+    assert_eq!(
+        err_string(call(
+            &keys,
+            "totp-check",
+            &tuple(vec![name("none"), name(&code)])
+        )),
+        "no totp secret named 'none'"
+    );
+    let narrowed = KeysHandler {
+        uses: Grant::Some(vec!["other".into()]),
+        ..keys.clone()
+    };
+    assert!(err_string(call(
+        &narrowed,
+        "totp-check",
+        &tuple(vec![name("login"), name(&code)])
+    ))
+    .contains("not granted"));
 }
 
 #[test]
