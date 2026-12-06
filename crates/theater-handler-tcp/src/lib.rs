@@ -342,6 +342,17 @@ use theater::pack_bridge::{
 /// and only until this deadline fires.
 const TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// `listen` and `connect` refuse while the configured TLS couldn't be built,
+/// rather than listen or connect in plaintext.
+fn refuse_broken_tls(tls_error: &Option<String>, verb: &str) -> Result<(), Value> {
+    match tls_error {
+        Some(e) => Err(Value::String(format!(
+            "TLS is configured but unusable ({e}); refusing to {verb}"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Default deadline for an outbound `connect()` (`connect_timeout_secs`).
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -784,20 +795,33 @@ pub struct TcpHandler {
     cancellation_token: CancellationToken,
     /// TLS context for encrypted connections (shared across clones)
     tls_context: Arc<Option<TlsContext>>,
+    /// Why the configured TLS could not be built (an unreadable certificate,
+    /// say). While set, `listen` and `connect` refuse rather than run in
+    /// plaintext where the config asked for TLS.
+    tls_error: Option<String>,
     /// This actor's own read and write bounds (never shared between actors)
     timeouts: Arc<InstanceTimeouts>,
 }
 
+/// The TLS context `config` asks for, or why it can't be built. A failure is
+/// kept, never turned into plaintext: `listen` and `connect` refuse while it
+/// stands.
+fn build_tls(config: &TcpHandlerConfig) -> (Arc<Option<TlsContext>>, Option<String>) {
+    match TlsContext::from_config(config) {
+        Ok(ctx) => (Arc::new(ctx), None),
+        Err(e) => {
+            error!(
+                "Failed to build TLS context: {}. listen and connect will refuse.",
+                e
+            );
+            (Arc::new(None), Some(e.to_string()))
+        }
+    }
+}
+
 impl TcpHandler {
     pub fn new(config: TcpHandlerConfig) -> Self {
-        // Build TLS context from config
-        let tls_context = match TlsContext::from_config(&config) {
-            Ok(ctx) => Arc::new(ctx),
-            Err(e) => {
-                error!("Failed to build TLS context: {}. TLS will be disabled.", e);
-                Arc::new(None)
-            }
-        };
+        let (tls_context, tls_error) = build_tls(&config);
 
         let idle_timeout = config.idle_timeout_secs.map(std::time::Duration::from_secs);
 
@@ -808,6 +832,7 @@ impl TcpHandler {
             actor_handle: Arc::new(std::sync::Mutex::new(None)),
             cancellation_token: CancellationToken::new(),
             tls_context,
+            tls_error,
             timeouts: Arc::new(InstanceTimeouts::default()),
         }
     }
@@ -1329,19 +1354,11 @@ impl TcpHandler {
             None => self.config.clone(),
         };
 
-        // Build TLS context from config if different from current
-        let tls_context = if config.is_some() {
-            // New config provided, rebuild TLS context
-            match TlsContext::from_config(&tcp_config) {
-                Ok(ctx) => Arc::new(ctx),
-                Err(e) => {
-                    error!("Failed to build TLS context: {}. TLS will be disabled.", e);
-                    Arc::new(None)
-                }
-            }
+        // A new config rebuilds the TLS context; none reuses the current one.
+        let (tls_context, tls_error) = if config.is_some() {
+            build_tls(&tcp_config)
         } else {
-            // Reuse existing TLS context
-            self.tls_context.clone()
+            (self.tls_context.clone(), self.tls_error.clone())
         };
 
         // Apply a per-actor manifest `idle_timeout_secs` onto the shared state.
@@ -1364,6 +1381,7 @@ impl TcpHandler {
             actor_handle: Arc::new(std::sync::Mutex::new(None)),
             cancellation_token: CancellationToken::new(),
             tls_context,
+            tls_error,
             timeouts: Arc::new(InstanceTimeouts::default()), // this actor's own, never shared
         }
     }
@@ -1584,12 +1602,14 @@ impl Handler for TcpHandler {
         let allowed_connect_list = self.config.allowed_connect.clone();
         let aid_connect = actor_id_for_closures;
         let tls_for_connect = self.tls_context.clone();
+        let tls_error_connect = self.tls_error.clone();
         let connect_deadline = deadline_secs(self.config.connect_timeout_secs, CONNECT_TIMEOUT);
 
         let st_listen = state.clone();
         let allowed_listen_list = self.config.allowed_listen.clone();
         let aid_listen = actor_id_for_closures;
         let tls_for_listen = self.tls_context.clone();
+        let tls_error_listen = self.tls_error.clone();
 
         let st_accept = state.clone();
         let aid_accept = actor_id_for_closures;
@@ -1654,10 +1674,12 @@ impl Handler for TcpHandler {
                 let allowed_connect = allowed_connect_list.clone();
                 let actor_id = aid_connect;
                 let tls_ctx = tls_for_connect.clone();
+                let tls_error = tls_error_connect.clone();
                 async move {
                     let _ph = PhaseLog::new("tcp.connect");
                     let address = parse_string(&input)?;
                     check_address(&allowed_connect, "connect", &address)?;
+                    refuse_broken_tls(&tls_error, "connect")?;
                     st.check_connection_limit().await?;
                     debug!("tcp connect to {}", address);
 
@@ -1743,11 +1765,13 @@ impl Handler for TcpHandler {
                 let actor_handle_arc = actor_handle_for_listen.clone();
                 let cancel_token = cancel_token_for_listen.clone();
                 let tls_ctx = tls_for_listen.clone();
+                let tls_error = tls_error_listen.clone();
 
                 async move {
                     let _ph = PhaseLog::new("tcp.listen");
                     let address = parse_string(&input)?;
                     check_address(&allowed_listen, "listen", &address)?;
+                    refuse_broken_tls(&tls_error, "listen")?;
                     debug!("tcp listen on {}", address);
 
                     let listener = TcpListener::bind(&address)
@@ -3590,6 +3614,86 @@ mod tests {
         let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
 
         (acceptor, connector)
+    }
+
+    /// Call one tcp host function on a handler, as an actor would.
+    async fn call_tcp(handler: &mut dyn Handler, verb: &str, input: Value) -> Value {
+        let mut imports = theater::pack_bridge::HostImports::new();
+        let mut ctx = theater::handler::HandlerContext::new();
+        ctx.actor_id = Some(TheaterId::generate());
+        let (theater_tx, _theater_rx) = tokio::sync::mpsc::unbounded_channel();
+        ctx.theater_tx = Some(theater_tx);
+        handler
+            .register_host_functions(&mut imports, &mut ctx)
+            .unwrap();
+        let import = imports
+            .imports()
+            .iter()
+            .find(|i| i.function == verb)
+            .unwrap();
+        (import.func)(input).await.unwrap()
+    }
+
+    fn refused(result: &Value, verb: &str) -> bool {
+        matches!(result, Value::Result { value: Err(e), .. }
+            if matches!(&**e, Value::String(s)
+                if s.starts_with("TLS is configured but unusable") && s.ends_with(&format!("refusing to {verb}"))))
+    }
+
+    /// A TLS listener whose certificate can't be read refuses to listen, rather
+    /// than listen in plaintext on what should be a TLS port; the same for a
+    /// client whose TLS config can't be built. Both for the host's template and
+    /// for an actor's own [[handler]] block (0309).
+    #[tokio::test]
+    async fn unusable_tls_refuses_to_listen_or_connect() {
+        let missing = std::path::PathBuf::from("/nonexistent/0309/cert.pem");
+        let server = TcpHandlerConfig {
+            server_tls: Some(ServerTlsConfig {
+                enabled: true,
+                cert: missing.clone(),
+                key: missing.clone(),
+                auto_handshake: true,
+            }),
+            ..Default::default()
+        };
+        let mut template = TcpHandler::new(server.clone());
+        let r = call_tcp(&mut template, "listen", Value::String("127.0.0.1:0".into())).await;
+        assert!(refused(&r, "listen"), "{r:?}");
+
+        let mut instance = TcpHandler::new(TcpHandlerConfig::default())
+            .create_instance(Some(&HandlerConfig::new("tcp", &server)));
+        let r = call_tcp(
+            instance.as_mut(),
+            "listen",
+            Value::String("127.0.0.1:0".into()),
+        )
+        .await;
+        assert!(refused(&r, "listen"), "{r:?}");
+
+        let client = TcpHandlerConfig {
+            client_tls: Some(ClientTlsConfig {
+                enabled: true,
+                ca_cert: Some(missing),
+                skip_verify: false,
+                pin_sha256: None,
+                auto_handshake: true,
+            }),
+            ..Default::default()
+        };
+        let mut template = TcpHandler::new(client);
+        let r = call_tcp(
+            &mut template,
+            "connect",
+            Value::String("127.0.0.1:9".into()),
+        )
+        .await;
+        assert!(refused(&r, "connect"), "{r:?}");
+
+        // A config that asks for no TLS gets past the check (here it stops later,
+        // with no actor set up to accept for).
+        let mut plain = TcpHandler::new(TcpHandlerConfig::default());
+        let r = call_tcp(&mut plain, "listen", Value::String("127.0.0.1:0".into())).await;
+        assert!(!refused(&r, "listen"), "{r:?}");
     }
 
     /// `connect_timeout_secs` and `client_handshake_timeout_secs`: unset is the
