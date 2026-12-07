@@ -509,6 +509,11 @@ struct ConnectionEntry {
     owner: TheaterId,
     state: ConnectionState,
     data_mode: DataMode,
+    /// Ends this connection's read loop, once it is active (a child of the
+    /// actor's token). The read loop holds the read half, and a TLS stream's
+    /// halves share one socket, so dropping the write half alone leaves the
+    /// socket open: a timed-out send cancels this too (0322).
+    reader: Option<CancellationToken>,
 }
 
 /// The address a connection was made against, as the actor wrote it:
@@ -661,7 +666,13 @@ async fn send_bounded(
             // stream lock is released before the map's, as everywhere else
             *stream_guard = StreamState::Closed;
             drop(stream_guard);
-            st.connections.lock().await.remove(&conn_id);
+            let removed = st.connections.lock().await.remove(&conn_id);
+            // An active connection's read loop still holds the read half, which
+            // keeps the socket open: end it too, so the socket closes, the peer
+            // sees the close and the fd is freed (0322).
+            if let Some(reader) = removed.and_then(|e| e.reader) {
+                reader.cancel();
+            }
             Err(Value::String(format!(
                 "timeout: the send wasn't done within {}ms; connection {} closed",
                 bound.unwrap_or_default().as_millis(),
@@ -1232,6 +1243,7 @@ async fn handle_accepted_connection(
             owner: actor_id,
             state: ConnectionState::Pending,
             data_mode: DataMode::Passive,
+            reader: None,
         },
     );
 
@@ -1744,6 +1756,7 @@ impl Handler for TcpHandler {
                             owner: actor_id,
                             state: ConnectionState::Active, // Outbound = active
                             data_mode: DataMode::Passive,
+                            reader: None,
                         },
                     );
                     debug!("tcp connected to {} as conn={}", address, id);
@@ -1909,6 +1922,7 @@ impl Handler for TcpHandler {
                             owner: actor_id,
                             state: ConnectionState::Pending, // Starts pending!
                             data_mode: DataMode::Passive,
+                            reader: None,
                         },
                     );
                     debug!("tcp accepted conn={} from {} (pending)", conn_id, peer_addr);
@@ -2068,6 +2082,10 @@ impl Handler for TcpHandler {
                                 *stream_guard = StreamState::WriteOnly(write_half);
                                 drop(stream_guard);
                                 entry.data_mode = new_mode;
+                                // its own token, so one connection's read loop can
+                                // be ended without the actor's (0322)
+                                let reader = cancel_token.child_token();
+                                entry.reader = Some(reader.clone());
 
                                 // Get actor handle for callbacks
                                 let actor_handle = {
@@ -2088,7 +2106,7 @@ impl Handler for TcpHandler {
                                     actor_handle,
                                     st.clone(),
                                     new_mode == DataMode::Once,
-                                    cancel_token.clone(),
+                                    reader,
                                     tls_first,
                                 )
                                 .await;
@@ -3208,6 +3226,7 @@ mod tests {
                 owner: acceptor_id,
                 state: ConnectionState::Pending,
                 data_mode: DataMode::Passive,
+                reader: None,
             },
         );
         (st, conn_id, acceptor_id, client)
@@ -3265,6 +3284,7 @@ mod tests {
                 owner,
                 state: ConnectionState::Active,
                 data_mode: DataMode::Active,
+                reader: None,
             },
         );
 
@@ -4192,6 +4212,7 @@ mod tests {
                 owner: TheaterId::generate(),
                 state: ConnectionState::Active,
                 data_mode: DataMode::Passive,
+                reader: None,
             },
         );
         let big = vec![0u8; 64 * 1024 * 1024];
@@ -4226,6 +4247,107 @@ mod tests {
             "the stream wasn't dropped"
         );
         client.abort();
+    }
+
+    /// 0322: an *active* connection's timed-out send must close the socket.
+    /// Its read loop holds the read half, and a TLS stream's halves share one
+    /// socket, so dropping the write half alone left the socket open: the peer
+    /// never saw a close (server2's 3-minute silence) and the server kept a
+    /// read task and an fd per cut. Now the read loop ends within a second of
+    /// the timeout, and the client reads to the end of the stream.
+    #[tokio::test]
+    async fn a_timed_out_send_on_an_active_connection_closes_the_socket() {
+        let (acceptor, connector) = test_tls_pair();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (start_reading, reading) = tokio::sync::oneshot::channel::<()>();
+        let client = tokio::spawn(async move {
+            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+            let mut tls = connector.connect(name, tcp).await.unwrap();
+            let _ = reading.await; // deaf until the server's send has timed out
+            let mut buf = vec![0u8; 64 * 1024];
+            // whatever was buffered, then the end: EOF, or an error for a close
+            // without close_notify; either way the read must finish
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Ok(n) = tls.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            })
+            .await
+            .is_ok()
+        });
+        let (tcp, peer_addr) = listener.accept().await.unwrap();
+        let server = acceptor.accept(tcp).await.unwrap();
+
+        // the activate path: write half in the entry, read half in the loop
+        let st = Arc::new(SharedTcpState::new(None, None));
+        let conn_id = st.next_id();
+        let (read_half, write_half) = UnifiedStream::ServerTls(server).into_split();
+        let stream_arc = Arc::new(Mutex::new(StreamState::WriteOnly(write_half)));
+        let reader = CancellationToken::new();
+        st.connections.lock().await.insert(
+            conn_id,
+            ConnectionEntry {
+                stream: stream_arc.clone(),
+                peer_addr,
+                origin: ConnOrigin::Accepted("127.0.0.1:0".into()),
+                owner: TheaterId::generate(),
+                state: ConnectionState::Active,
+                data_mode: DataMode::Active,
+                reader: Some(reader.clone()),
+            },
+        );
+        // a mock actor that answers any callback
+        let (op_tx, mut op_rx) = tokio::sync::mpsc::channel::<ActorOperation>(4);
+        let (info_tx, _info_rx) = tokio::sync::mpsc::channel(4);
+        let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(async move {
+            while let Some(ActorOperation::CallFunctionPack { response_tx, .. }) =
+                op_rx.recv().await
+            {
+                let _ = response_tx.send(Ok(vec![]));
+            }
+        });
+        let loop_task = tokio::spawn(tcp_read_loop(
+            conn_id,
+            read_half,
+            ActorHandle::new(op_tx, info_tx, ctrl_tx),
+            st.clone(),
+            false,
+            reader,
+        ));
+
+        let big = vec![0u8; 64 * 1024 * 1024];
+        let r = send_bounded(
+            &st,
+            conn_id,
+            &stream_arc,
+            &big,
+            Some(Duration::from_millis(300)),
+        )
+        .await;
+        assert!(
+            matches!(r, Err(Value::String(ref e)) if e.starts_with("timeout:")),
+            "{r:?}"
+        );
+        // the read loop ends (releasing the read half, so the socket closes)
+        tokio::time::timeout(Duration::from_secs(1), loop_task)
+            .await
+            .expect("the read loop must end within a second of the timeout")
+            .unwrap();
+        assert!(
+            st.connections.lock().await.get(&conn_id).is_none(),
+            "still registered"
+        );
+        // and the client, reading now, reaches the end of the stream
+        let _ = start_reading.send(());
+        assert!(
+            client.await.unwrap(),
+            "the client never saw the connection close"
+        );
     }
 
     /// The lock wait is inside the bound too (tova): with the stream's lock
@@ -4525,6 +4647,7 @@ mod tls_upgrade_tests {
                 owner: TheaterId::generate(),
                 state: ConnectionState::Active,
                 data_mode: DataMode::Active,
+                reader: None,
             },
         );
         let (op_tx, mut op_rx) = tokio::sync::mpsc::channel::<ActorOperation>(4);
