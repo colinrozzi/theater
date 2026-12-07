@@ -1,6 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, ValueEnum};
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::{debug, error};
@@ -46,6 +47,12 @@ pub struct SpawnArgs {
     /// Disable actor log output to stdout
     #[arg(long)]
     pub no_actor_logs: bool,
+
+    /// The key handler's directory (theater:simple/keys): a real directory,
+    /// mode 700, owned by the user running theater, outside every actor's
+    /// filesystem root. Left out, the key verbs return an error.
+    #[arg(long, value_name = "DIR")]
+    pub key_dir: Option<PathBuf>,
 }
 
 /// `theater setup` takes the same arguments as `theater spawn`.
@@ -109,6 +116,41 @@ pub async fn execute_setup(args: &SetupArgs, ctx: &CommandContext) -> Result<(),
     run(args, ctx, /* call_init = */ false).await
 }
 
+/// `--key-dir`, checked: not itself a symlink, and once resolved a real
+/// directory, mode 700, owned by the effective uid. Returns the resolved path,
+/// which is what the key handler gets, so what was checked is what is used.
+fn checked_key_dir(dir: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let given = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if given.file_type().is_symlink() {
+        return Err(format!(
+            "{} is a symlink; give the directory itself",
+            dir.display()
+        ));
+    }
+    let real = dir
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    let meta = std::fs::symlink_metadata(&real).map_err(|e| format!("{}: {e}", real.display()))?;
+    if !meta.is_dir() {
+        return Err(format!("{} is not a directory", real.display()));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode != 0o700 {
+        return Err(format!("{} is mode {mode:o}, not 700", real.display()));
+    }
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        return Err(format!(
+            "{} is owned by uid {}, not this user ({euid})",
+            real.display(),
+            meta.uid()
+        ));
+    }
+    Ok(real)
+}
+
 /// Render a manifest reference safe for logs/errors. An `inline:<content>`
 /// reference embeds the manifest body (which may carry secrets in
 /// `initial_state`), so collapse it to a byte count; file/URL/store references
@@ -148,6 +190,17 @@ async fn run(args: &SpawnArgs, ctx: &CommandContext, call_init: bool) -> Result<
     let manifest = ManifestConfig::from_toml_str(&manifest_content)
         .map_err(|e| CliError::invalid_manifest(format!("Failed to parse manifest: {}", e)))?;
 
+    let key_dir = match &args.key_dir {
+        Some(dir) => Some(checked_key_dir(dir).map_err(|reason| {
+            CliError::invalid_input(
+                "--key-dir",
+                dir.display().to_string(),
+                format!("{reason}; it must be a real directory, mode 700, owned by you"),
+            )
+        })?),
+        None => None,
+    };
+
     // Create the TheaterRuntime in-process
     let (theater_tx, theater_rx) = mpsc::unbounded_channel::<TheaterCommand>();
     // One URL→bytes cache shared across every entry point in this CLI
@@ -161,7 +214,7 @@ async fn run(args: &SpawnArgs, ctx: &CommandContext, call_init: bool) -> Result<
         &theater_stage::StandardHandlers {
             show_actor_logs: !args.no_actor_logs,
             resource_cache: resource_cache.clone(),
-            ..Default::default()
+            key_dir,
         },
     );
 
@@ -369,4 +422,63 @@ async fn run(args: &SpawnArgs, ctx: &CommandContext, call_init: bool) -> Result<
     let _ = tokio::time::timeout(tokio::time::Duration::from_secs(12), runtime_handle).await;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod key_dir_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn dir_with_mode(mode: u32) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_private_directory_of_ours_is_taken_resolved() {
+        let dir = dir_with_mode(0o700);
+        assert_eq!(
+            checked_key_dir(dir.path()).unwrap(),
+            dir.path().canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn anything_else_is_refused() {
+        let open = dir_with_mode(0o755);
+        assert!(checked_key_dir(open.path())
+            .unwrap_err()
+            .contains("mode 755, not 700"));
+
+        let target = dir_with_mode(0o700);
+        let holder = tempfile::tempdir().unwrap();
+        let link = holder.path().join("keys");
+        std::os::unix::fs::symlink(target.path(), &link).unwrap();
+        assert!(checked_key_dir(&link).unwrap_err().contains("is a symlink"));
+
+        let file = holder.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(checked_key_dir(&file)
+            .unwrap_err()
+            .contains("not a directory"));
+
+        assert!(checked_key_dir(&holder.path().join("missing")).is_err());
+        // (Owned by another uid needs a second user; the check is meta.uid() != geteuid.)
+    }
+
+    #[test]
+    fn the_flag_parses_for_spawn_and_setup() {
+        let args =
+            SpawnArgs::try_parse_from(["spawn", "m.toml", "--key-dir", "/var/lib/host/keys"])
+                .unwrap();
+        assert_eq!(args.key_dir, Some(PathBuf::from("/var/lib/host/keys")));
+        assert_eq!(
+            SpawnArgs::try_parse_from(["spawn", "m.toml"])
+                .unwrap()
+                .key_dir,
+            None
+        );
+    }
 }

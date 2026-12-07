@@ -161,3 +161,57 @@ pub fn standard_handlers(
 
     registry
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use theater::config::actor_manifest::HandlerConfig;
+    use theater::handler::HandlerContext;
+    use theater::pack_bridge::{HostImports, Value};
+
+    /// `key-new` for an actor granted every key, on a node built with `key_dir`.
+    async fn key_new(key_dir: Option<std::path::PathBuf>) -> Value {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let node = standard_handlers(
+            tx,
+            &StandardHandlers {
+                key_dir,
+                ..Default::default()
+            },
+        );
+        let grant = HandlerConfig::new("keys", BTreeMap::from([("keys", vec!["*"])]));
+        let actor = node.clone_with_configs(&[grant], None);
+        let mut handlers = actor.get_handlers();
+        let keys = handlers.iter_mut().find(|h| h.name() == "keys").unwrap();
+        let mut imports = HostImports::new();
+        keys.register_host_functions(&mut imports, &mut HandlerContext::new())
+            .unwrap();
+        let import = imports
+            .imports()
+            .iter()
+            .find(|i| i.function == "key-new")
+            .unwrap();
+        (import.func)(Value::String("node".into())).await.unwrap()
+    }
+
+    /// `key_dir` reaches the key handler: with one, a granted actor makes a key
+    /// there; without one, the key verbs say so (`theater spawn --key-dir`).
+    #[tokio::test]
+    async fn key_dir_reaches_the_key_handler() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = key_new(Some(dir.path().to_path_buf())).await;
+        assert!(
+            matches!(&made, Value::Result { value: Ok(_), .. }),
+            "{made:?}"
+        );
+        assert!(dir.path().join("node.key").exists());
+
+        let refused = key_new(None).await;
+        assert!(
+            matches!(&refused, Value::Result { value: Err(e), .. }
+                if **e == Value::String("no key directory configured".into())),
+            "{refused:?}"
+        );
+    }
+}

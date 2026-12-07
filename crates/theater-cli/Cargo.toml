@@ -22,6 +22,7 @@ name = "theater"
 path = "src/main.rs"
 
 [dependencies]
+libc = "0.2"
 # Internal dependencies
 theater.workspace = true
 theater-native.workspace = true
