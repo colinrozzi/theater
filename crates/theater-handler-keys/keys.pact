@@ -40,5 +40,12 @@ interface keys {
         x25519-public: func(name: string) -> result<string, string>
         seal: func(recipient: string, plaintext: list<u8>) -> result<list<u8>, string>
         open: func(name: string, sealed: list<u8>) -> result<list<u8>, string>
+
+        // TOTP (RFC 6238: HMAC-SHA-1, 6 digits, 30 s steps): whether `code` is
+        // the code for the secret `name`, now or one step either side. Answers
+        // the step it matched, so a caller keeping the last step used can take
+        // each code once. The secret is written by an admin (no verb makes
+        // one, since showing it to a phone would put it on a chain).
+        totp-check: func(name: string, code: string) -> result<u64, string>
     }
 }

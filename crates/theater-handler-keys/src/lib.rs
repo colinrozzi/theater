@@ -12,7 +12,8 @@
 //! STORAGE: one host directory, `KeysHandlerConfig::dir`, never named by an
 //! actor. `<name>.key` is an ed25519 seed as hex, `<name>.p256` a P-256 key as a
 //! PKCS#8 PEM, `<name>.x25519` an X25519 secret as hex (the formats wisp's
-//! `wisp-crypto` used, so its key directories work unchanged). Files are mode
+//! `wisp-crypto` used, so its key directories work unchanged), and
+//! `<name>.totp` a TOTP secret as base32, written by an admin. Files are mode
 //! 600 in a 700 directory; each call reads the file it needs, so nothing is
 //! cached. Keep the directory outside every actor's filesystem root, by path
 //! text as well as after resolving: that is the deploy's rule, since this
@@ -39,6 +40,7 @@ use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::ChaCha20Poly1305;
 use ed25519_dalek::{Signer, SigningKey};
 use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey, LineEnding};
 use serde::{Deserialize, Serialize};
@@ -256,6 +258,7 @@ enum Kind {
     Ed25519,
     P256,
     X25519,
+    Totp,
 }
 
 impl Kind {
@@ -264,6 +267,7 @@ impl Kind {
             Kind::Ed25519 => "key",
             Kind::P256 => "p256",
             Kind::X25519 => "x25519",
+            Kind::Totp => "totp",
         }
     }
 
@@ -272,6 +276,7 @@ impl Kind {
             Kind::Ed25519 => "key",
             Kind::P256 => "p256 key",
             Kind::X25519 => "x25519 key",
+            Kind::Totp => "totp secret",
         }
     }
 }
@@ -319,6 +324,12 @@ impl KeysHandler {
         let secret = from_hex::<32>(self.read(Kind::X25519, name)?.trim())
             .ok_or_else(|| format!("key file for '{name}' is not a 32-byte hex secret"))?;
         Ok(x25519_dalek::StaticSecret::from(secret))
+    }
+
+    fn load_totp(&self, name: &str) -> Result<Vec<u8>, String> {
+        base32_decode(&self.read(Kind::Totp, name)?)
+            .filter(|secret| !secret.is_empty())
+            .ok_or_else(|| format!("totp secret for '{name}' is not base32"))
     }
 
     /// Whole or not at all, and never over an existing key: the key is written
@@ -489,6 +500,68 @@ fn webpush_encrypt(
     Ok(out)
 }
 
+// ── TOTP ─────────────────────────────────────────────────────────────────────
+
+/// RFC 4648 base32, as authenticator apps write secrets: case-insensitive,
+/// spaces and `=` padding ignored. None for any other character.
+fn base32_decode(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let (mut bits, mut nbits) = (0u32, 0u32);
+    for c in text.chars().filter(|c| !c.is_whitespace() && *c != '=') {
+        let v = match c.to_ascii_uppercase() {
+            c @ 'A'..='Z' => c as u32 - 'A' as u32,
+            c @ '2'..='7' => c as u32 - '2' as u32 + 26,
+            _ => return None,
+        };
+        bits = (bits << 5) | v;
+        nbits += 5;
+        if nbits >= 8 {
+            nbits -= 8;
+            out.push((bits >> nbits) as u8);
+            bits &= (1 << nbits) - 1;
+        }
+    }
+    Some(out)
+}
+
+const TOTP_STEP_SECS: u64 = 30;
+
+/// RFC 6238 / 4226: the 6-digit code for `secret` at time step `step`.
+fn totp_code(secret: &[u8], step: u64) -> u32 {
+    let mut mac = <Hmac<sha1::Sha1> as Mac>::new_from_slice(secret).expect("any key length");
+    mac.update(&step.to_be_bytes());
+    let hash = mac.finalize().into_bytes();
+    let offset = (hash[19] & 0x0f) as usize;
+    let binary = u32::from_be_bytes([
+        hash[offset],
+        hash[offset + 1],
+        hash[offset + 2],
+        hash[offset + 3],
+    ]) & 0x7fff_ffff;
+    binary % 1_000_000
+}
+
+/// The step, of now and one either side, whose code is `code` (6 ASCII
+/// digits), compared in constant time; None if none is.
+fn totp_check_at(secret: &[u8], code: &str, now_secs: u64) -> Option<u64> {
+    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let step = now_secs / TOTP_STEP_SECS;
+    let mut matched = None;
+    for candidate in [step.saturating_sub(1), step, step + 1] {
+        let want = format!("{:06}", totp_code(secret, candidate));
+        let differs = want
+            .bytes()
+            .zip(code.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+        if differs == 0 && matched.is_none() {
+            matched = Some(candidate);
+        }
+    }
+    matched
+}
+
 // ── the verbs ────────────────────────────────────────────────────────────────
 
 /// The arguments of a host call: one may come bare or as a 1-tuple, several
@@ -609,12 +682,28 @@ fn call(keys: &KeysHandler, verb: &str, input: &Value) -> Result<Value, Value> {
         "open" => bytes(name_and_bytes(input, "open").and_then(|(name, sealed)| {
             open(&keys.load_x25519(&name)?, &sealed).ok_or_else(|| "cannot open".to_string())
         })),
+        "totp-check" => match args(input) {
+            [Value::String(name), Value::String(code)] => keys
+                .load_totp(name)
+                .and_then(|secret| {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_err(|_| "the clock is before 1970".to_string())?
+                        .as_secs();
+                    totp_check_at(&secret, code, now).ok_or_else(|| "wrong code".to_string())
+                })
+                .map(Value::U64)
+                .map_err(Value::String),
+            _ => Err(Value::String(
+                "totp-check expects a secret name and a code".into(),
+            )),
+        },
         other => Err(Value::String(format!("keys has no verb '{other}'"))),
     }
 }
 
 /// Every verb, as `keys.pact` declares them.
-const VERBS: [&str; 12] = [
+const VERBS: [&str; 13] = [
     "key-new",
     "public",
     "sign",
@@ -627,6 +716,7 @@ const VERBS: [&str; 12] = [
     "x25519-public",
     "seal",
     "open",
+    "totp-check",
 ];
 
 impl Handler for KeysHandler {
