@@ -27,7 +27,10 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+# GrantTable::for_tests, for reviewed_grants_test only
+theater = { workspace = true, features = ["test-support"] }
 tempfile = "3.8.1"
+sha2.workspace = true
 libc = "0.2"
 test-log = "0.2"
 serde = { version = "1.0", features = ["derive"] }

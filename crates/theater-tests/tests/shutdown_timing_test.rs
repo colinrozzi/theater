@@ -48,6 +48,7 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Helper to create a minimal manifest config for testing
 fn create_test_manifest(name: &str, wasm_path: &str) -> ManifestConfig {
     ManifestConfig {
+        source_sha256: None,
         name: name.to_string(),
         version: "0.1.0".to_string(),
         package: wasm_path.to_string(),
@@ -535,6 +536,7 @@ async fn test_actor_shutdown_with_runtime_handler() {
 
     // Create manifest with both self and runtime (control) handlers
     let manifest = ManifestConfig {
+        source_sha256: None,
         name: "shutdown-test-runtime".to_string(),
         version: "0.1.0".to_string(),
         package: wasm_path.to_string(),

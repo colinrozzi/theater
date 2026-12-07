@@ -387,3 +387,32 @@ Paths are under `crates/`; "rt" is `theater/src/theater_runtime.rs`.
 - **Restricting a list that is unrestricted** (`None`) gives the restriction
   (`intersect_options` in `theater/src/config/permissions.rs`). Before
   0069 it gave `None` (unrestricted), so a policy that limited hosts did nothing.
+
+### Reviewed children (0310)
+
+Checked on branch `reviewed-grants` (ticket 0310, 2026-12-07);
+`theater/src/config/grants.rs`, tests in
+`theater-tests/tests/reviewed_grants_test.rs`.
+
+- **`theater spawn --grants FILE`** gives a grant table to the first actor the
+  host starts after it is set (`TheaterRuntime::set_grants`); nothing an actor
+  does can name one, so no child ever holds a table.
+- **Reviewed:** when that actor spawns a child whose manifest text hashes
+  (sha256 of the exact bytes `ManifestConfig::from_str` parsed, kept as
+  `source_sha256`) to a line of the table, the child is built as a host-started
+  actor is, from the host's handlers, but from an empty base: each permission
+  its manifest restricts to and nothing else (an omitted or `inherit` policy is
+  `disallow`, an allow-list a `restrict` leaves unset is empty), only the
+  handlers its manifest lists (`HandlerRegistry::clone_with_only_configs`), and
+  the lists a handler reads as "any" when absent (tcp and udp addresses,
+  process programs, message-server senders, rpc callers) empty when absent.
+  It stays its spawner's child, and its own children narrow from it.
+- **Refused, not narrowed:** a table that is a symlink, isn't owned by uid 0,
+  or is writable by its group or others, and a listed manifest whose package is
+  outside /nix/store. The table is read at each spawn. A manifest built in code
+  (no source text) or not listed narrows from the spawner as above.
+- **Host-started actors, by contrast,** get every host handler, listed in their
+  manifest or not, with the host's defaults for those it doesn't configure
+  (`clone_with_configs`): a host-started actor with no keys block gets the
+  keys handler's whole template grant. That is why a reviewed child doesn't
+  take that path as is.

@@ -213,6 +213,28 @@ impl HandlerRegistry {
         new_registry
     }
 
+    /// Like [`Self::clone_with_configs`], but only the handlers `configs` names:
+    /// a reviewed child (0310, config::grants) gets no handler its manifest
+    /// leaves out.
+    pub fn clone_with_only_configs(
+        &self,
+        configs: &[HandlerConfig],
+        permissions: Option<&crate::config::permissions::HandlerPermission>,
+    ) -> Self {
+        let mut new_registry = HandlerRegistry::new();
+        for handler in &self.handlers {
+            if let Some(config) = configs.iter().find(|c| c.type_name() == handler.name()) {
+                let mut instance = handler.create_instance(Some(config));
+                instance.set_permissions(permissions);
+                new_registry.handlers.push(instance);
+            }
+        }
+        if let Some(chain) = &self.replay_chain {
+            new_registry.replay_chain = Some(chain.clone());
+        }
+        new_registry
+    }
+
     /// Like [`Self::clone_with_configs`], for an actor spawned by another: `self`
     /// is the spawner's own handlers, and every config must first pass the
     /// matching handler's [`Handler::check_child_config`]. A handler with no

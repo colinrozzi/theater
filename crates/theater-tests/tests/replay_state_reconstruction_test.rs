@@ -67,6 +67,7 @@ fn start_runtime() -> mpsc::UnboundedSender<TheaterCommand> {
 
 fn manifest(name: &str, handlers: Vec<HandlerConfig>) -> ManifestConfig {
     ManifestConfig {
+        source_sha256: None,
         name: name.to_string(),
         version: "0.1.0".to_string(),
         package: state_test_wasm_path(),

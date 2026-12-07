@@ -87,6 +87,7 @@ fn wasm_path(actor_dir: &str, wasm_name: &str) -> String {
 /// manifest yet still monitors).
 fn self_only_manifest(name: &str, package: &str) -> ManifestConfig {
     ManifestConfig {
+        source_sha256: None,
         name: name.to_string(),
         version: "0.1.0".to_string(),
         package: package.to_string(),

@@ -67,6 +67,7 @@ fn start_runtime(router: MessageRouter) -> mpsc::UnboundedSender<TheaterCommand>
 
 fn manifest(name: &str) -> ManifestConfig {
     ManifestConfig {
+        source_sha256: None,
         name: name.to_string(),
         version: "0.1.0".to_string(),
         package: wasm_path(),

@@ -8,6 +8,7 @@ use crate::actor::handle::ActorHandle;
 use crate::actor::runtime::{ActorRuntime, ActorRuntimeError};
 use crate::actor::types::{ActorControl, ActorError, ActorInfo, ActorOperation};
 use crate::chain::ChainEvent;
+use crate::config::grants::{self, GrantTable};
 use crate::config::inheritance::HandlerPermissionPolicy;
 use crate::config::permissions::HandlerPermission;
 use crate::handler::HandlerRegistry;
@@ -157,6 +158,10 @@ pub struct TheaterRuntime<E: crate::executor::Spawn> {
     /// observers (CLI log streaming, embedded debug consoles) that
     /// multiplex events from many actors and need to attribute them.
     global_subscribers: Vec<Sender<(TheaterId, ChainEvent)>>,
+    /// The host's grant table (0310, `theater spawn --grants`), and the one
+    /// actor it applies to: the first the host starts after it is set.
+    grants: Option<GrantTable>,
+    grants_holder: Option<TheaterId>,
 }
 
 /// # ActorProcess
@@ -277,7 +282,18 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
             executor,
             handler_registry,
             global_subscribers: Vec::new(),
+            grants: None,
+            grants_holder: None,
         })
+    }
+
+    /// Give the next actor the host starts this grant table (0310): a child
+    /// it spawns from a manifest the table lists gets exactly that manifest's
+    /// grants rather than a share of its own (config::grants). Only ever one
+    /// actor holds it; nothing an actor does can name a table.
+    pub fn set_grants(&mut self, table: GrantTable) {
+        self.grants = Some(table);
+        self.grants_holder = None;
     }
 
     /// The shared URL→bytes cache. Server top-level start, CLI top-level
@@ -890,10 +906,42 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
         // defaults, etc. live in the caller). The runtime no longer stores it:
         // state lives inside the module, so `init_state` is delivered to the
         // actor as the *argument* of its `init` export below (see the init-fire).
-        let built = match parent_id {
+        if parent_id.is_none() && self.grants.is_some() && self.grants_holder.is_none() {
+            self.grants_holder = Some(actor_id);
+        }
+        // A spawn by the table's holder from a listed manifest is reviewed.
+        let reviewed = match (
+            &self.grants,
+            self.grants_holder,
+            parent_id,
+            manifest.as_ref(),
+        ) {
+            (Some(table), Some(holder), Some(parent), Some(m)) if holder == parent => {
+                table.reviewed(m)
+            }
+            _ => Ok(None),
+        };
+        let built = match (reviewed, parent_id) {
+            (Err(e), _) => Err(anyhow::anyhow!("{}", e)),
+            // Reviewed: built as the host builds an actor it starts, from an
+            // empty base: exactly its manifest's grants and handlers.
+            (Ok(Some(name)), _) => {
+                info!("spawning reviewed manifest {} ({})", name, actor_name);
+                let manifest = manifest.as_ref().expect("a reviewed spawn has a manifest");
+                let permissions = grants::reviewed_permissions(&manifest.permission_policy);
+                let configs = grants::reviewed_handler_configs(&manifest.handlers);
+                let registry = self
+                    .handler_registry
+                    .clone_with_only_configs(&configs, Some(&permissions));
+                Ok(ActorHandlers {
+                    child_handlers: registry.clone(),
+                    registry,
+                    permissions,
+                })
+            }
             // Started by the host: root is the parent and the host's handlers
             // are the templates.
-            None => match manifest {
+            (Ok(None), None) => match manifest {
                 Some(ref manifest) => {
                     self.create_handler_registry_for_manifest(
                         manifest,
@@ -915,9 +963,10 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
             // Spawned by an actor: start from what the spawner has. If the
             // spawner is gone there is nothing to narrow from, so refuse
             // rather than fall back to root.
-            Some(parent) => match self.actors.get(&parent) {
+            (Ok(None), Some(parent)) => match self.actors.get(&parent) {
                 Some(spawner) => {
                     let manifest = manifest.clone().unwrap_or_else(|| ManifestConfig {
+                        source_sha256: None,
                         name: actor_name.clone(),
                         version: String::new(),
                         package: String::new(),

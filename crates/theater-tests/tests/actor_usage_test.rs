@@ -82,6 +82,7 @@ async fn usage_counts_calls_their_time_and_memory() {
             wasm_bytes,
             name: Some("usage-child".to_string()),
             manifest: Some(ManifestConfig {
+                source_sha256: None,
                 name: "usage-child".to_string(),
                 version: "0.1.0".to_string(),
                 package: path.clone(),

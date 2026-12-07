@@ -45,6 +45,7 @@ fn full_registry(theater_tx: mpsc::UnboundedSender<TheaterCommand>) -> HandlerRe
 
 fn manifest(name: &str, wasm_path: &str) -> ManifestConfig {
     ManifestConfig {
+        source_sha256: None,
         name: name.to_string(),
         version: "0.1.0".to_string(),
         package: wasm_path.to_string(),
@@ -269,6 +270,7 @@ async fn spawn(
 ) -> theater::id::TheaterId {
     let wasm_bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {} wasm: {}", name, e));
     let m = ManifestConfig {
+        source_sha256: None,
         name: name.to_string(),
         version: "0.1.0".to_string(),
         package: path.to_string(),
