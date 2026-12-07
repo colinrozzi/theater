@@ -50,7 +50,9 @@ impl GrantTable {
     }
 
     /// Tests only: CI can't make a uid-0 file or write into the nix store.
-    #[doc(hidden)]
+    /// Behind `test-support`, so no shipped build can make a table that skips
+    /// the uid-0 or store checks (lux, #283).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn for_tests(path: impl Into<PathBuf>, owner: u32, store: &str) -> Self {
         Self {
             path: path.into(),

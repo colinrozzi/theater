@@ -12,6 +12,12 @@ categories.workspace = true
 rust-version.workspace = true
 readme = "README.md"
 
+
+[features]
+# GrantTable::for_tests (config::grants): a table with any owner and store, for
+# tests that can't make a uid-0 file. Never enabled by a shipped build.
+test-support = []
+
 [dependencies]
 # Core dependencies
 anyhow.workspace = true
