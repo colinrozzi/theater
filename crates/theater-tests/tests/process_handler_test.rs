@@ -58,6 +58,7 @@ fn start_runtime() -> mpsc::UnboundedSender<TheaterCommand> {
 
 fn manifest() -> ManifestConfig {
     ManifestConfig {
+        source_sha256: None,
         name: "process-test".to_string(),
         version: "0.1.0".to_string(),
         package: wasm_path(),

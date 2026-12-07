@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 use std::fmt::Display;
 use std::path::PathBuf;
 use tracing::debug;
@@ -38,6 +39,11 @@ pub struct ManifestConfig {
     pub permission_policy: HandlerPermissionPolicy,
     #[serde(default, rename = "handler")]
     pub handlers: Vec<HandlerConfig>,
+    /// The sha256 of the exact text this manifest was parsed from, which a
+    /// host's grant table names (0310, config::grants). `None` for a manifest
+    /// built in code.
+    #[serde(skip)]
+    pub source_sha256: Option<[u8; 32]>,
 }
 
 impl Display for ManifestConfig {
@@ -153,6 +159,11 @@ impl HandlerConfig {
         let mut table = self.raw.clone();
         table.remove("type");
         toml::Value::Table(table).try_into()
+    }
+
+    /// Set `key` to `value` unless the config already has it.
+    pub fn set_default(&mut self, key: &str, value: toml::Value) {
+        self.raw.entry(key.to_string()).or_insert(value);
     }
 }
 
@@ -416,6 +427,9 @@ impl ManifestConfig {
             config.permission_policy.file_system
         );
 
+        // the bytes just parsed, never a second read (0310)
+        let mut config = config;
+        config.source_sha256 = Some(sha2::Sha256::digest(content.as_bytes()).into());
         Ok(config)
     }
 

@@ -53,6 +53,15 @@ pub struct SpawnArgs {
     /// filesystem root. Left out, the key verbs return an error.
     #[arg(long, value_name = "DIR")]
     pub key_dir: Option<PathBuf>,
+
+    /// A grant table (0310) for the actor this command starts: a child it
+    /// spawns from a manifest the table lists (by the sha256 of its exact
+    /// text) gets exactly that manifest's grants, from an empty base, instead
+    /// of a share of its own. The file must be owned by root, writable by no
+    /// one else, and not a symlink; a listed manifest's package must be in
+    /// /nix/store. Lines: `<sha256 hex>  <name>`.
+    #[arg(long, value_name = "FILE")]
+    pub grants: Option<PathBuf>,
 }
 
 /// `theater setup` takes the same arguments as `theater spawn`.
@@ -227,6 +236,10 @@ async fn run(args: &SpawnArgs, ctx: &CommandContext, call_init: bool) -> Result<
     )
     .await
     .map_err(|e| CliError::server_error(format!("Failed to create runtime: {}", e)))?;
+
+    if let Some(path) = &args.grants {
+        runtime.set_grants(theater::config::grants::GrantTable::new(path));
+    }
 
     // Set up global event subscription (receives events from ALL actors)
     let (global_events_tx, mut global_events_rx) = mpsc::channel(256);

@@ -111,6 +111,7 @@ fn manifest(name: &str, handlers: Vec<HandlerConfig>) -> ManifestConfig {
     let mut all = vec![HandlerConfig::unit("self")];
     all.extend(handlers);
     ManifestConfig {
+        source_sha256: None,
         name: name.to_string(),
         version: "0.1.0".to_string(),
         package: String::new(),

@@ -3596,6 +3596,7 @@ dependencies = [
  "packr",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "test-log",
  "theater",

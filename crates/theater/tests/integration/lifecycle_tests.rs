@@ -14,6 +14,7 @@ use tokio::time::timeout;
 // Create a basic test manifest config for a simple actor
 fn create_test_manifest() -> ManifestConfig {
     let mut config = ManifestConfig {
+        source_sha256: None,
         name: "test-actor".to_string(),
         package: "test-package-path".to_string(),
         ..Default::default()

@@ -31,6 +31,7 @@ async fn test_handler_creation_permission_validation() {
 
     // Create a manifest that requests these handlers
     let _manifest = ManifestConfig {
+        source_sha256: None,
         name: "test-actor".to_string(),
         package: "test.wasm".to_string(),
         handlers: vec![

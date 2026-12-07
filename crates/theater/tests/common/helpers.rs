@@ -35,6 +35,7 @@ pub fn create_test_event_data(event_type: &str, _data: &[u8]) -> ChainEventData 
 /// Create a basic test actor manifest
 pub fn create_test_manifest(name: &str) -> ManifestConfig {
     let mut config = ManifestConfig {
+        source_sha256: None,
         name: name.to_string(),
         version: "1.0.0".to_string(),
         package: format!("{}.wasm", name),

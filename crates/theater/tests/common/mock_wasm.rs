@@ -123,6 +123,7 @@ impl MockActorComponentFactory {
     /// Create a basic component with standard function results
     pub async fn create_basic_component(store: ActorStore) -> Result<MockActorComponent> {
         let config = ManifestConfig {
+            source_sha256: None,
             name: "test-actor".to_string(),
             package: "test-package.wasm".to_string(),
             version: "1.0.0".to_string(),

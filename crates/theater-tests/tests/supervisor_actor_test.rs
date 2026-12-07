@@ -53,6 +53,7 @@ fn full_registry(theater_tx: mpsc::UnboundedSender<TheaterCommand>) -> HandlerRe
 /// runtime-control access.
 fn granted_manifest(name: &str, wasm_path: &str, handlers: Vec<HandlerConfig>) -> ManifestConfig {
     ManifestConfig {
+        source_sha256: None,
         name: name.to_string(),
         version: "0.1.0".to_string(),
         package: wasm_path.to_string(),
@@ -208,6 +209,7 @@ async fn spawn_with_parent(
     parent: Option<theater::id::TheaterId>,
 ) -> theater::id::TheaterId {
     let manifest = ManifestConfig {
+        source_sha256: None,
         name: name.to_string(),
         version: "0.1.0".to_string(),
         package: String::new(),
@@ -330,6 +332,7 @@ async fn spawn_with_init(
     init_state: Value,
 ) -> theater::id::TheaterId {
     let manifest = ManifestConfig {
+        source_sha256: None,
         name: name.to_string(),
         version: "0.1.0".to_string(),
         package: String::new(),
