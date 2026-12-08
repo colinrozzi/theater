@@ -2039,14 +2039,14 @@ dependencies = [
 
 [[package]]
 name = "packr"
-version = "0.25.0"
+version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "546841f63a8047b47e5ad622fedb8e5fdd3eb2ed479f49380173a26d1ff5dc5c"
+checksum = "71d45b71425021c6d84985c73bd9fa42a2d9a76ce444d9edb1a6a19b360ad8db"
 dependencies = [
  "anyhow",
  "async-trait",
  "clap",
- "packr-abi 0.25.0",
+ "packr-abi 0.25.1",
  "serde",
  "serde_json",
  "sha2",
@@ -2070,24 +2070,24 @@ dependencies = [
 
 [[package]]
 name = "packr-abi"
-version = "0.25.0"
+version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07558c04d3fb8fadd1322c6aca6ea79175fd1b42ae49ef4659dfc41936d71449"
+checksum = "b9c82e4f178a1db05d5d74e72082e82503d5cb640d6c0d6ff548d45c649350ba"
 dependencies = [
  "hashbrown 0.14.5",
- "packr-derive 0.25.0",
+ "packr-derive 0.25.1",
  "serde",
  "sha2",
 ]
 
 [[package]]
 name = "packr-core"
-version = "0.25.0"
+version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2d7b3041695ab96b13a450084ed38fd425af1951e9a95bc4a06496d79f27692"
+checksum = "b1d4273a9e5c358779b22d4162c148e215e00a73289361eba74a41c5e55de8bc"
 dependencies = [
  "async-trait",
- "packr-abi 0.25.0",
+ "packr-abi 0.25.1",
  "sha2",
  "thiserror 1.0.69",
  "wasmparser 0.219.2",
@@ -2106,9 +2106,9 @@ dependencies = [
 
 [[package]]
 name = "packr-derive"
-version = "0.25.0"
+version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45f701c938c87234ba55a690a2c5daa60ba74bc2402038b57029a3731bb978f3"
+checksum = "5c13d89707709e61f1b0705e08c89827db219833f282d57e9032cca1a0b149c4"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2141,9 +2141,9 @@ dependencies = [
 
 [[package]]
 name = "packr-wasmtime"
-version = "0.25.0"
+version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eff8f0717f3f9037a9ba764b9f6d18c75ad80969804b45c28f0467cd66f8c59e"
+checksum = "496a99e9307c571286e9a2b506fa83eb0ef4912122bbe73a1354e0351b3a5386"
 dependencies = [
  "async-trait",
  "packr-core",
@@ -3208,7 +3208,7 @@ dependencies = [
  "hex",
  "mockall",
  "packr",
- "packr-abi 0.25.0",
+ "packr-abi 0.25.1",
  "packr-core",
  "packr-wasmtime",
  "pretty_assertions",
@@ -3230,6 +3230,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "wasmtime 31.0.0",
+ "wat",
 ]
 
 [[package]]
@@ -3238,7 +3239,7 @@ version = "0.3.11"
 dependencies = [
  "console",
  "hex",
- "packr-abi 0.25.0",
+ "packr-abi 0.25.1",
  "serde",
  "sha1",
  "tracing",
