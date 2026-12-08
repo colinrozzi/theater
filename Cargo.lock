@@ -957,7 +957,7 @@ checksum = "ad5208a115eaba24916f7456929832e310a81518c641f93fee4f89aa93aa3675"
 dependencies = [
  "cfg-if",
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1098,7 +1098,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2040,8 +2040,7 @@ dependencies = [
 [[package]]
 name = "packr"
 version = "0.25.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "546841f63a8047b47e5ad622fedb8e5fdd3eb2ed479f49380173a26d1ff5dc5c"
+source = "git+https://github.com/colinrozzi/pack?rev=ab4466a28bb8adb033041abdb5dd5666798a33b3#ab4466a28bb8adb033041abdb5dd5666798a33b3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2071,8 +2070,7 @@ dependencies = [
 [[package]]
 name = "packr-abi"
 version = "0.25.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07558c04d3fb8fadd1322c6aca6ea79175fd1b42ae49ef4659dfc41936d71449"
+source = "git+https://github.com/colinrozzi/pack?rev=ab4466a28bb8adb033041abdb5dd5666798a33b3#ab4466a28bb8adb033041abdb5dd5666798a33b3"
 dependencies = [
  "hashbrown 0.14.5",
  "packr-derive 0.25.0",
@@ -2083,8 +2081,7 @@ dependencies = [
 [[package]]
 name = "packr-core"
 version = "0.25.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2d7b3041695ab96b13a450084ed38fd425af1951e9a95bc4a06496d79f27692"
+source = "git+https://github.com/colinrozzi/pack?rev=ab4466a28bb8adb033041abdb5dd5666798a33b3#ab4466a28bb8adb033041abdb5dd5666798a33b3"
 dependencies = [
  "async-trait",
  "packr-abi 0.25.0",
@@ -2107,8 +2104,7 @@ dependencies = [
 [[package]]
 name = "packr-derive"
 version = "0.25.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45f701c938c87234ba55a690a2c5daa60ba74bc2402038b57029a3731bb978f3"
+source = "git+https://github.com/colinrozzi/pack?rev=ab4466a28bb8adb033041abdb5dd5666798a33b3#ab4466a28bb8adb033041abdb5dd5666798a33b3"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2142,8 +2138,7 @@ dependencies = [
 [[package]]
 name = "packr-wasmtime"
 version = "0.25.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eff8f0717f3f9037a9ba764b9f6d18c75ad80969804b45c28f0467cd66f8c59e"
+source = "git+https://github.com/colinrozzi/pack?rev=ab4466a28bb8adb033041abdb5dd5666798a33b3#ab4466a28bb8adb033041abdb5dd5666798a33b3"
 dependencies = [
  "async-trait",
  "packr-core",
@@ -2690,7 +2685,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2703,7 +2698,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3147,7 +3142,7 @@ dependencies = [
  "getrandom 0.4.2",
  "once_cell",
  "rustix 1.1.4",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3230,6 +3225,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "wasmtime 31.0.0",
+ "wat",
 ]
 
 [[package]]
@@ -4831,7 +4827,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]

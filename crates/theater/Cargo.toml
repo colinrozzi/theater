@@ -35,6 +35,8 @@ wasmtime = { version = "31.0", features = ["component-model", "async"] }
 # pack_bridge's InterfaceImpl parses via the umbrella and hashes via packr-core.
 # Dropping it fully needs parse_pact surfaced in packr-core (pack-dev).
 packr.workspace = true
+# 0324: a hand-written guest whose result is a crafted CGRF graph
+wat = "1"
 packr-core.workspace = true
 packr-wasmtime.workspace = true
 packr-abi = { workspace = true, features = ["derive"] }
@@ -65,3 +67,5 @@ mockall = "0.11.4"
 # For the self-contained gate test: link a fixture member + bundled allocator
 # into a self-contained composite in-test (packr::link, DEFAULT_ALLOCATOR_WASM).
 packr.workspace = true
+# 0324: a hand-written guest whose result is a crafted CGRF graph
+wat = "1"
