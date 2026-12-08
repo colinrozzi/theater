@@ -384,6 +384,20 @@ async fn connect_within(
     }
 }
 
+/// The sha256 (hex) of the leaf certificate the server presented in this
+/// client TLS session: what root's way in and hosts sign over, now that a
+/// CA-verified client doesn't know it in advance as a pinned one does (0325).
+fn peer_cert_sha256(tls: &tokio_rustls::client::TlsStream<TcpStream>) -> Option<String> {
+    use sha2::Digest;
+    let leaf = tls.get_ref().1.peer_certificates()?.first()?;
+    Some(
+        sha2::Sha256::digest(leaf.as_ref())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
+}
+
 /// The client side of a TLS handshake over `tcp`, giving up after `deadline`
 /// (if any). On any error `tcp` is dropped, which closes the connection.
 async fn client_handshake_within(
@@ -514,6 +528,9 @@ struct ConnectionEntry {
     /// halves share one socket, so dropping the write half alone leaves the
     /// socket open: a timed-out send cancels this too (0322).
     reader: Option<CancellationToken>,
+    /// The sha256 (hex) of the server's leaf certificate, for a connection this
+    /// actor made with a client TLS handshake (`peer-cert-sha256`, 0325).
+    peer_cert_sha256: Option<String>,
 }
 
 /// The address a connection was made against, as the actor wrote it:
@@ -1244,6 +1261,7 @@ async fn handle_accepted_connection(
             state: ConnectionState::Pending,
             data_mode: DataMode::Passive,
             reader: None,
+            peer_cert_sha256: None,
         },
     );
 
@@ -1662,6 +1680,8 @@ impl Handler for TcpHandler {
 
         let st_close = state.clone();
         let aid_close = actor_id_for_closures;
+        let st_peer_cert = state.clone();
+        let aid_peer_cert = actor_id_for_closures;
 
         let st_upgrade_server = state.clone();
         let aid_upgrade_server = actor_id_for_closures;
@@ -1744,6 +1764,10 @@ impl Handler for TcpHandler {
                         UnifiedStream::Plain(tcp_stream)
                     };
 
+                    let peer_cert = match &unified_stream {
+                        UnifiedStream::ClientTls(tls) => peer_cert_sha256(tls),
+                        _ => None,
+                    };
                     let id = st.next_id();
                     st.connections.lock().await.insert(
                         id,
@@ -1757,6 +1781,7 @@ impl Handler for TcpHandler {
                             state: ConnectionState::Active, // Outbound = active
                             data_mode: DataMode::Passive,
                             reader: None,
+                            peer_cert_sha256: peer_cert,
                         },
                     );
                     debug!("tcp connected to {} as conn={}", address, id);
@@ -1923,6 +1948,7 @@ impl Handler for TcpHandler {
                             state: ConnectionState::Pending, // Starts pending!
                             data_mode: DataMode::Passive,
                             reader: None,
+                            peer_cert_sha256: None,
                         },
                     );
                     debug!("tcp accepted conn={} from {} (pending)", conn_id, peer_addr);
@@ -2601,6 +2627,47 @@ impl Handler for TcpHandler {
                 }),
             );
         // ----------------------------------------------------------------
+        // peer-cert-sha256(connection-id: string) -> result<string, string>
+        //
+        // The sha256 (hex) of the server's leaf certificate on a connection
+        // this actor made with a client TLS handshake (connect with client_tls,
+        // or upgrade-to-tls-client). With a CA-verified client the actor
+        // learns it here, to sign over, as a pinned one knows it beforehand
+        // (0325).
+        // ----------------------------------------------------------------
+        imports.define(
+            "theater:simple/tcp",
+            "peer-cert-sha256",
+            pact_result_host_fn(move |input: Value| {
+                let st = st_peer_cert.clone();
+                let actor_id = aid_peer_cert;
+                async move {
+                    let conn_id_str = parse_string(&input)?;
+                    let conn_id = string_to_id(&conn_id_str)?;
+                    let connections = st.connections.lock().await;
+                    let entry = connections.get(&conn_id).ok_or_else(|| {
+                        Value::String(format!("Connection not found: {}", conn_id_str))
+                    })?;
+                    if entry.owner != actor_id {
+                        return Err(Value::String(format!(
+                            "Connection {} not owned by this actor",
+                            conn_id_str
+                        )));
+                    }
+                    entry
+                        .peer_cert_sha256
+                        .clone()
+                        .map(Value::String)
+                        .ok_or_else(|| {
+                            Value::String(format!(
+                                "Connection {} has no client TLS session (no peer certificate)",
+                                conn_id_str
+                            ))
+                        })
+                }
+            }),
+        );
+        // ----------------------------------------------------------------
         // upgrade-to-tls-server(connection-id: string) -> result<_, string>
         //
         // For STARTTLS-style protocols: the actor accepts a plain TCP
@@ -2840,8 +2907,13 @@ impl Handler for TcpHandler {
                             )));
                         }
                     };
+                    let peer_cert = peer_cert_sha256(&tls_stream);
                     *guard = StreamState::Full(Box::new(UnifiedStream::ClientTls(tls_stream)));
                     drop(guard);
+                    // the stream lock is released before the map's, as everywhere else
+                    if let Some(entry) = st.connections.lock().await.get_mut(&conn_id) {
+                        entry.peer_cert_sha256 = peer_cert;
+                    }
 
                     debug!(
                         "tcp upgrade-to-tls-client conn={} server_name={}",
@@ -3227,6 +3299,7 @@ mod tests {
                 state: ConnectionState::Pending,
                 data_mode: DataMode::Passive,
                 reader: None,
+                peer_cert_sha256: None,
             },
         );
         (st, conn_id, acceptor_id, client)
@@ -3285,6 +3358,7 @@ mod tests {
                 state: ConnectionState::Active,
                 data_mode: DataMode::Active,
                 reader: None,
+                peer_cert_sha256: None,
             },
         );
 
@@ -3652,6 +3726,153 @@ mod tests {
             .find(|i| i.function == verb)
             .unwrap();
         (import.func)(input).await.unwrap()
+    }
+
+    /// Register a handler's host functions once, as one actor, and return a
+    /// caller for them: unlike `call_tcp`, every call is the same actor, so it
+    /// can use a connection an earlier call made.
+    fn one_actor(
+        handler: &mut dyn Handler,
+    ) -> impl Fn(&str, Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send>>
+    {
+        let mut imports = theater::pack_bridge::HostImports::new();
+        let mut ctx = theater::handler::HandlerContext::new();
+        ctx.actor_id = Some(TheaterId::generate());
+        let (theater_tx, _theater_rx) = tokio::sync::mpsc::unbounded_channel();
+        ctx.theater_tx = Some(theater_tx);
+        handler
+            .register_host_functions(&mut imports, &mut ctx)
+            .unwrap();
+        let imports = Arc::new(imports);
+        move |verb: &str, input: Value| {
+            let imports = imports.clone();
+            let verb = verb.to_string();
+            Box::pin(async move {
+                let import = imports
+                    .imports()
+                    .iter()
+                    .find(|i| i.function == verb)
+                    .unwrap();
+                (import.func)(input).await.unwrap()
+            })
+        }
+    }
+
+    fn ok_string(v: Value) -> String {
+        match v {
+            Value::Result {
+                value: Ok(inner), ..
+            } => match *inner {
+                Value::String(s) => s,
+                other => panic!("expected a string, got {other:?}"),
+            },
+            other => panic!("expected ok, got {other:?}"),
+        }
+    }
+
+    /// 0325: after a client TLS handshake an actor reads the server's leaf
+    /// certificate's sha256, the value root's way in and hosts sign over: the
+    /// certificate's own hash (here also the pin that verified it). A plain
+    /// connection has none.
+    #[tokio::test]
+    async fn peer_cert_sha256_is_the_servers_certificate() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use sha2::Digest;
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let der = certified.cert.der().to_vec();
+        let want: String = sha2::Sha256::digest(&der)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let server = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(der)],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der())),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_addr = tls_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = tls_listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut tls) = acceptor.accept(tcp).await {
+                        let mut b = [0u8; 1];
+                        let _ = tls.read(&mut b).await;
+                    }
+                });
+            }
+        });
+        let plain_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let plain_addr = plain_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((tcp, _)) = plain_listener.accept().await {
+                held.push(tcp);
+            }
+        });
+
+        let mut tls_handler = TcpHandler::new(TcpHandlerConfig {
+            client_tls: Some(ClientTlsConfig {
+                enabled: true,
+                ca_cert: None,
+                skip_verify: false,
+                pin_sha256: Some(want.clone()),
+                auto_handshake: true,
+            }),
+            ..Default::default()
+        });
+        let call = one_actor(&mut tls_handler);
+        let id = ok_string(call("connect", Value::String(tls_addr.to_string())).await);
+        assert_eq!(
+            ok_string(call("peer-cert-sha256", Value::String(id)).await),
+            want
+        );
+
+        // the same after a plain connect upgraded with upgrade-to-tls-client
+        let mut starttls_handler = TcpHandler::new(TcpHandlerConfig {
+            client_tls: Some(ClientTlsConfig {
+                enabled: true,
+                ca_cert: None,
+                skip_verify: false,
+                pin_sha256: Some(want.clone()),
+                auto_handshake: false,
+            }),
+            ..Default::default()
+        });
+        let call = one_actor(&mut starttls_handler);
+        let id = ok_string(call("connect", Value::String(tls_addr.to_string())).await);
+        let upgraded = call(
+            "upgrade-to-tls-client",
+            Value::Tuple(vec![
+                Value::String(id.clone()),
+                Value::String("localhost".into()),
+            ]),
+        )
+        .await;
+        assert!(
+            matches!(upgraded, Value::Result { value: Ok(_), .. }),
+            "{upgraded:?}"
+        );
+        assert_eq!(
+            ok_string(call("peer-cert-sha256", Value::String(id)).await),
+            want
+        );
+
+        let mut plain_handler = TcpHandler::new(TcpHandlerConfig::default());
+        let call = one_actor(&mut plain_handler);
+        let id = ok_string(call("connect", Value::String(plain_addr.to_string())).await);
+        match call("peer-cert-sha256", Value::String(id)).await {
+            Value::Result { value: Err(e), .. } => {
+                assert!(
+                    matches!(&*e, Value::String(s) if s.contains("no client TLS session")),
+                    "{e:?}"
+                )
+            }
+            other => panic!("a plain connection has no peer certificate: {other:?}"),
+        }
     }
 
     fn refused(result: &Value, verb: &str) -> bool {
@@ -4213,6 +4434,7 @@ mod tests {
                 state: ConnectionState::Active,
                 data_mode: DataMode::Passive,
                 reader: None,
+                peer_cert_sha256: None,
             },
         );
         let big = vec![0u8; 64 * 1024 * 1024];
@@ -4298,6 +4520,7 @@ mod tests {
                 state: ConnectionState::Active,
                 data_mode: DataMode::Active,
                 reader: Some(reader.clone()),
+                peer_cert_sha256: None,
             },
         );
         // a mock actor that answers any callback
@@ -4648,6 +4871,7 @@ mod tls_upgrade_tests {
                 state: ConnectionState::Active,
                 data_mode: DataMode::Active,
                 reader: None,
+                peer_cert_sha256: None,
             },
         );
         let (op_tx, mut op_rx) = tokio::sync::mpsc::channel::<ActorOperation>(4);

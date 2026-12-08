@@ -119,5 +119,11 @@ interface tcp {
         // server-name is the hostname used for SNI and cert verification.
         // Uses the client_tls config on this handler.
         upgrade-to-tls-client: func(connection-id: string, server-name: string) -> result<_, string>
+
+        // The sha256 (hex) of the server's leaf certificate on a connection
+        // this actor made with a client TLS handshake (connect with client_tls,
+        // or upgrade-to-tls-client): what a CA-verified client signs over, as
+        // a pinned one knows it beforehand. An error for a plain connection.
+        peer-cert-sha256: func(connection-id: string) -> result<string, string>
     }
 }
