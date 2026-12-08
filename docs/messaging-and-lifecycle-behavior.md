@@ -387,3 +387,23 @@ Paths are under `crates/`; "rt" is `theater/src/theater_runtime.rs`.
 - **Restricting a list that is unrestricted** (`None`) gives the restriction
   (`intersect_options` in `theater/src/config/permissions.rs`). Before
   0069 it gave `None` (unrestricted), so a policy that limited hosts did nothing.
+
+## 7. A tcp send's bound (0322)
+
+Checked on branch `tcp-timeout-closes` (ticket 0322, 2026-12-07),
+`theater-handler-tcp/src/lib.rs` (`send_bounded`, `tcp_read_loop`), test
+`a_timed_out_send_on_an_active_connection_closes_the_socket`.
+
+- A send with a write bound that runs out drops the stream at once, with no
+  graceful TLS shutdown (that would wait to flush the very records the peer
+  isn't reading, #264), and forgets the connection.
+- **For an active (`active`/`active-tls`) connection that drop also ends its
+  read loop**, through the connection's own cancellation token (a child of the
+  actor's). Before 0322 it didn't: the read loop held the read half, and a TLS
+  stream's halves share one socket, so the socket stayed open, the peer never
+  saw a close, and the server kept a read task and an fd for every cut
+  (server2's peer, behind server3's gate with its 5 s bound, waited out its
+  silence check every 3 minutes). Now the socket closes when the read half is
+  dropped and the peer reads to the end of the stream.
+- `close` is unchanged: it shuts the write side gracefully (close_notify, then
+  FIN) and the read loop ends when the peer closes too.
