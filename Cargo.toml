@@ -113,21 +113,12 @@ theater-handler-http-client = { version = "0.3.0", path = "crates/theater-handle
 # graph — the two-Value hazard. `packr` (umbrella, old AsyncRuntime/AsyncCtx API)
 # is kept transitionally for the incremental migration and dropped once
 # pack_bridge + every handler move to packr-core (the clean end state).
-packr = "0.25.0"
-packr-abi = "0.25.0"
-packr-core = "0.25.0"
-packr-wasmtime = "0.25.0"
+packr = "0.25.1"
+packr-abi = "0.25.1"
+packr-core = "0.25.1"
+packr-wasmtime = "0.25.1"
 
 # Metadata for Nix crane builds
 [workspace.metadata.crane]
 name = "theater"
 
-# 0324, until pack 0.25.1 is published (pack #139): pack's main with #138, the
-# CGRF decoder's count bounds, depth limit and refusal of shared nodes. Then
-# this goes and the packr versions above become "0.25.1".
-[patch.crates-io]
-packr = { git = "https://github.com/colinrozzi/pack", rev = "ab4466a28bb8adb033041abdb5dd5666798a33b3" }
-packr-abi = { git = "https://github.com/colinrozzi/pack", rev = "ab4466a28bb8adb033041abdb5dd5666798a33b3" }
-packr-core = { git = "https://github.com/colinrozzi/pack", rev = "ab4466a28bb8adb033041abdb5dd5666798a33b3" }
-packr-wasmtime = { git = "https://github.com/colinrozzi/pack", rev = "ab4466a28bb8adb033041abdb5dd5666798a33b3" }
-packr-derive = { git = "https://github.com/colinrozzi/pack", rev = "ab4466a28bb8adb033041abdb5dd5666798a33b3" }
