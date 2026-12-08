@@ -407,3 +407,19 @@ Checked on branch `tcp-timeout-closes` (ticket 0322, 2026-12-07),
   dropped and the peer reads to the end of the stream.
 - `close` is unchanged: it shuts the write side gracefully (close_notify, then
   FIN) and the read loop ends when the peer closes too.
+
+## 8. The peer certificate's hash (0325)
+
+Checked on branch `tcp-peer-cert-sha256` (ticket 0325, 2026-12-07), test
+`peer_cert_sha256_is_the_servers_certificate`.
+
+- `peer-cert-sha256(connection-id)` gives the sha256 (lowercase hex) of the
+  leaf certificate the server presented, on a connection the actor made with a
+  client TLS handshake: `connect` with `client_tls`, or a plain `connect`
+  upgraded with `upgrade-to-tls-client`. The hash is taken when the handshake
+  completes and kept with the connection, so it is there in active mode too
+  (the split stream no longer exposes the TLS session).
+- A plain connection answers an error; another actor's connection answers "not
+  owned by this actor".
+- This is what a client signs over when it verifies the server by CA rather
+  than by `pin_sha256`, which already names the hash (root's way in, hosts).
