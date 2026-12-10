@@ -290,8 +290,14 @@ Paths are under `crates/`; "rt" is `theater/src/theater_runtime.rs`.
   (checked on the name the actor passed, not on what it resolves to).
   `None` admits any address, which is the default. `TcpHandlerConfig::listen` is still never read.
   `idle_timeout_secs` and `max_connections` live on state shared by every
-  tcp actor in the runtime: `max_connections` is the host's and a manifest's
-  value is ignored (lib.rs:1212); the last manifest to set
+  tcp actor in the runtime: `max_connections` limits nothing. The shared state
+  is made with none (`TcpHandler::new`, lib.rs:858), a manifest's value only
+  narrows its children's (lib.rs:227), and the one check
+  (`check_connection_limit`, lib.rs:794) runs in `connect()` (lib.rs:1715),
+  never on an accepted connection, so a listener's connections are uncapped
+  whatever a manifest says (checked at 82a4106, 2026-12-09, fern, experiment
+  0342: an actor that needs a cap counts in its own code, as field-node's
+  gate does); the last manifest to set
   `idle_timeout_secs` sets it for all. `connect_timeout_secs` and
   `client_handshake_timeout_secs` (ticket 0303, 2026-12-06) are each actor's
   own: `connect()` gives up on the TCP connect after the first, and the
