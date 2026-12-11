@@ -40,14 +40,15 @@ use std::sync::{Arc, Mutex};
 use tracing::{error, info};
 
 use theater::actor::handle::ActorHandle;
-use theater::chain::ChainEvent;
+use theater::chain::{
+    chain_subscription, ChainDelivery, ChainEvent, ChainReceiver, ChainSubscription,
+};
 use theater::events::decode_chain_event_payload;
 use theater::handler::{Handler, HandlerContext, SharedActorInstance};
 use theater::id::TheaterId;
 use theater::messages::{SubscribeReply, TheaterCommand};
 use theater::shutdown::ShutdownReceiver;
 use theater::subscription::{abnormal_termination, any_termination, Target};
-use tokio::sync::mpsc;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{oneshot, Notify};
 
@@ -74,7 +75,7 @@ struct LocalSub {
 /// subject serves all of them (subscribe on the first, unsubscribe on the last).
 type Subs = Arc<Mutex<HashMap<TheaterId, Vec<LocalSub>>>>;
 /// The monitor/link delivery receiver, taken by `setup` once.
-type EventRx = Arc<Mutex<Option<mpsc::Receiver<(TheaterId, ChainEvent)>>>>;
+type EventRx = Arc<Mutex<Option<ChainReceiver>>>;
 
 fn lifecycle_interface() -> InterfaceImpl {
     let pact = parse_pact(LIFECYCLE_PACT).expect("embedded lifecycle.pact should be valid");
@@ -97,7 +98,7 @@ pub struct LifecycleHandler {
     theater_tx: UnboundedSender<TheaterCommand>,
     /// Chain-subscriber sender handed to the subjects this actor relates to;
     /// their events arrive on `event_rx` (drained by `setup`).
-    event_tx: mpsc::Sender<(TheaterId, ChainEvent)>,
+    event_tx: ChainSubscription,
     event_rx: EventRx,
     /// This actor's relationships, keyed by subject.
     subs: Subs,
@@ -112,7 +113,7 @@ impl LifecycleHandler {
     }
 
     fn fresh(theater_tx: UnboundedSender<TheaterCommand>) -> Self {
-        let (event_tx, event_rx) = mpsc::channel(1024);
+        let (event_tx, event_rx) = chain_subscription(1024);
         Self {
             theater_tx,
             event_tx,
@@ -198,7 +199,17 @@ impl Handler for LifecycleHandler {
                 let notify = notify.clone();
                 async move {
                     let terminated = any_termination();
-                    while let Some((subject_id, event)) = event_rx.recv().await {
+                    while let Some(delivery) = event_rx.recv_delivery().await {
+                        let (subject_id, event) = match delivery {
+                            ChainDelivery::Event(subject_id, event) => (subject_id, event),
+                            // events this subject's chain couldn't give us (our
+                            // channel was full): reported to the actor as
+                            // monitor-dropped:N before its next delivery
+                            ChainDelivery::Gap { actor, dropped } => {
+                                queue.lock().unwrap().note_dropped(actor, dropped);
+                                continue;
+                            }
+                        };
                         // The Pattern does all filtering: `link` and a bare
                         // `monitor` key on termination, `monitor-filtered` on
                         // the caller's pattern. Every delivered event is
@@ -511,6 +522,12 @@ impl DeliveryQueue {
         }
     }
 
+    /// Count `n` of `subject`'s events as dropped: its chain couldn't deliver
+    /// them (a `ChainDelivery::Gap`).
+    fn note_dropped(&mut self, subject: TheaterId, n: u64) {
+        *self.dropped.entry(subject).or_default() += n;
+    }
+
     /// The next delivery, with the number of that subject's events dropped
     /// since its last delivery (reported to the actor first).
     fn pop(&mut self) -> Option<(TheaterId, ChainEvent, u64)> {
@@ -556,7 +573,7 @@ async fn add_subscription(
     id: TheaterId,
     input: &Value,
     theater_tx: &UnboundedSender<TheaterCommand>,
-    event_tx: mpsc::Sender<(TheaterId, ChainEvent)>,
+    event_tx: ChainSubscription,
     subs: &Subs,
     self_id: &Arc<Mutex<Option<TheaterId>>>,
     filter: Vec<Pattern>,
@@ -604,7 +621,7 @@ async fn add_subscription(
 fn remove_subscription(
     input: &Value,
     theater_tx: &UnboundedSender<TheaterCommand>,
-    event_tx: mpsc::Sender<(TheaterId, ChainEvent)>,
+    event_tx: ChainSubscription,
     subs: &Subs,
     target: Target,
 ) -> Result<Value, Value> {
@@ -636,6 +653,7 @@ fn remove_subscription(
 mod tests {
     use super::*;
     use theater::subscription::{any_lifecycle_event, any_termination};
+    use tokio::sync::mpsc;
 
     #[test]
     fn handler_name_and_interface_hashes_are_stable() {
@@ -720,21 +738,48 @@ mod tests {
         );
     }
 
+    /// 7b82e9a7: a gap in a subject's chain (our channel was full) is
+    /// reported, counted, with the subject's next delivery, its death here.
+    #[test]
+    fn a_chain_gap_is_reported_with_the_subjects_next_delivery() {
+        use theater::events::lifecycle::{ActorLifecycleEvent, TerminationCause};
+        use theater::events::{ChainEventData, ChainEventPayload};
+        let subject = TheaterId::generate();
+        let terminated = ChainEventData {
+            event_type: "terminated".into(),
+            data: ChainEventPayload::Lifecycle(ActorLifecycleEvent::Terminated {
+                cause: TerminationCause::Stopped,
+            }),
+        }
+        .to_chain_event(None);
+        let mut queue = DeliveryQueue::default();
+        queue.note_dropped(subject, 12);
+        assert!(queue.push(subject, terminated, true));
+        let (who, event, dropped) = queue.pop().unwrap();
+        assert_eq!(who, subject);
+        assert_eq!(event.event_type, "terminated");
+        assert_eq!(
+            dropped, 12,
+            "reported as monitor-dropped:12 before the death"
+        );
+    }
+
     /// edb7ad4d: the drainer never waits on the actor's instance. Its init
     /// holds the instance's write lock for the whole call; a drainer waiting
-    /// on it left the subjects' chains (which send with back-pressure) full
-    /// after 1024 events, freezing them, and through them the init.
+    /// on it stopped draining, so a subject's chain backed up (and, before
+    /// 7b82e9a7, blocked the subject). Here a subject's chain emits 3000
+    /// events while the instance is held, and the drainer keeps up.
     #[tokio::test(flavor = "current_thread")]
     async fn drains_subjects_while_its_actor_instance_is_held() {
         let (theater_tx, _theater_rx) = mpsc::unbounded_channel();
         let mut handler = LifecycleHandler::new(theater_tx);
-        let subject_chain = handler.event_tx.clone();
+        let subscription = handler.event_tx.clone();
         let (op_tx, _op_rx) = mpsc::channel(4);
         let (info_tx, _info_rx) = mpsc::channel(4);
         let (ctrl_tx, _ctrl_rx) = mpsc::channel(4);
         let instance: SharedActorInstance = Arc::new(tokio::sync::RwLock::new(None));
         let mut shutdown = theater::shutdown::ShutdownController::new();
-        let (_own_chain_tx, own_chain_rx) = mpsc::channel(1);
+        let (_own_chain, own_chain_rx) = chain_subscription(1);
 
         // the actor's init, mid-call
         let held = instance.clone().write_owned().await;
@@ -745,22 +790,28 @@ mod tests {
             own_chain_rx,
         ));
 
-        let event = ChainEvent {
-            hash: vec![],
-            parent_hash: None,
-            event_type: "subject-event".into(),
-            data: vec![],
-        };
         let subject = TheaterId::generate();
-        let sent = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            for _ in 0..3000 {
-                subject_chain.send((subject, event.clone())).await.unwrap();
+        let mut chain = theater::chain::StateChain::new(subject);
+        chain.add_subscriber(subscription.clone());
+        for i in 0..3000 {
+            chain
+                .add_encoded_event("subject-event".into(), vec![i as u8])
+                .await
+                .unwrap();
+            if i % 512 == 0 {
+                tokio::task::yield_now().await;
             }
-        })
-        .await;
-        assert!(
-            sent.is_ok(),
-            "a subject's chain blocked while the watcher's instance was held"
+        }
+        for _ in 0..100 {
+            if subscription.backlog() == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            subscription.backlog(),
+            0,
+            "the drainer stopped while the watcher's instance was held"
         );
         drop(held);
     }

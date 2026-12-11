@@ -573,8 +573,7 @@ impl ActorRuntime {
             // registered on the chain before the handler task starts.
             // Most handlers ignore the receiver; replay handler reads it
             // for streaming hash verification.
-            let (handler_event_tx, event_rx) =
-                tokio::sync::mpsc::channel::<(crate::TheaterId, crate::chain::ChainEvent)>(1024);
+            let (handler_event_tx, event_rx) = crate::chain::chain_subscription(1024);
             {
                 let mut chain_guard = chain.write().await;
                 chain_guard.add_subscriber(handler_event_tx);

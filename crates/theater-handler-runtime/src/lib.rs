@@ -34,7 +34,6 @@
 use serde::{Deserialize, Serialize};
 use theater::actor::handle::ActorHandle;
 use theater::actor::runtime::ActorRuntimeError;
-use theater::chain::ChainEvent;
 use theater::config::permissions::RuntimePermissions;
 use theater::events::lifecycle::{ActorLifecycleEvent, TerminationCause};
 use theater::events::{decode_chain_event_payload, ChainEventPayload};
@@ -620,7 +619,9 @@ impl Handler for RuntimeHandler {
                         // Subscribe to the child's chain AT SPAWN (subscription_tx
                         // registers before init, so the terminal event can't be
                         // missed).
-                        let (ev_tx, mut ev_rx) = mpsc::channel::<(TheaterId, ChainEvent)>(64);
+                        // its terminal event always arrives, even if the channel
+                        // is full (chain delivery's control path)
+                        let (ev_tx, mut ev_rx) = theater::chain::chain_subscription(64);
                         let name = Some(manifest.name.clone());
                         let init_state = resolve_init_state(init_state_override, &manifest);
                         let (response_tx, response_rx) = oneshot::channel();

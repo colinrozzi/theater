@@ -459,7 +459,34 @@ reproduced on a one-core daemon (`taskset`), theater 82a4106.
   is bounded (`DELIVERY_QUEUE_CAP`, 256, then counted drops reported as
   `monitor-dropped:N`). Test: `tests::drains_subjects_while_its_actor_instance_is_held`
   (theater-handler-lifecycle).
-- **Still open:** any subscriber that stops reading can stall the actor it
-  subscribes to, since the chain applies back-pressure. Making delivery
-  non-blocking needs a gap signal (a monitor must not silently miss a death),
-  so it is its own change.
+- Since §10, a subscriber that stops reading no longer stalls anyone at all.
+
+## 10. Chain delivery never blocks the writer (7b82e9a7)
+
+`crates/theater/src/chain/mod.rs`, 2026-12-11. Before, a chain sent each event
+to each subscriber with `send().await`, so any subscriber that stopped reading
+froze the actor writing the events: another actor's lifecycle handler (a monitor
+or link, through `SubscribeToActor`), or a CLI reading the global subscription.
+
+- **Offered, not awaited.** Each event goes to each subscriber with `try_send`.
+  A subscriber whose channel is full misses it.
+- **What a subscriber missed, it is told.** A run of misses ends with
+  `ChainDelivery::Gap { actor, dropped }` in its channel, in place, before the
+  next event it gets. `dropped` is exactly the events it missed.
+- **A terminal event is never missed.** If the channel is full, it goes, after
+  any open gap, on the subscription's control channel, which never fills. That
+  channel holds at most a gap and a terminal per actor, and past
+  `CONTROL_CEILING` (4096) the subscriber is evicted with an error, since only a
+  bug gets there.
+- **Reading.** `ChainReceiver::recv_delivery()` gives events and gaps, the
+  control channel first. `recv()` passes over gaps, for subscribers that don't
+  need them. A subscription is made with `chain::chain_subscription(capacity)`.
+- **Each consumer.** Lifecycle reports a subject's gap to its actor as
+  `monitor-dropped:N` before the subject's next delivery, and still delivers
+  its death. Replay treats a gap as a divergence, since it can't verify past
+  one. spawn-and-wait always gets its child's terminal event. The CLI prints the
+  gap (with `--events`). Every gap logs one warning, with the actor and the
+  count.
+- **Tests:** `chain::tests` (theater), and
+  `tests::a_chain_gap_is_reported_with_the_subjects_next_delivery`
+  (theater-handler-lifecycle).

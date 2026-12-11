@@ -245,8 +245,17 @@ impl Handler for ReplayHandler {
                 let mut verified_position = 0usize;
 
                 loop {
-                    match event_rx.recv().await {
-                        Some((_actor_id, actual_event)) => {
+                    match event_rx.recv_delivery().await {
+                        // events the chain couldn't deliver (this channel was
+                        // full): the chain can't be verified past here
+                        Some(crate::chain::ChainDelivery::Gap { dropped, .. }) => {
+                            let msg = format!(
+                                "Divergence: {dropped} events after event {verified_position} were not delivered to the verifier (it fell behind), so the chain can't be verified"
+                            );
+                            let _ = divergence_tx.send(msg);
+                            return verified_position;
+                        }
+                        Some(crate::chain::ChainDelivery::Event(_actor_id, actual_event)) => {
                             if verified_position >= expected_events_for_verify.len() {
                                 // More events than expected
                                 let msg = format!(

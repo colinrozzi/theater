@@ -69,7 +69,6 @@ use crate::actor::ActorRuntimeError;
 /// to provide asynchronous communication without blocking. Response channels
 /// (`oneshot::Sender`) are used extensively to allow commands to return results
 /// to their callers.
-use crate::chain::ChainEvent;
 use crate::id::TheaterId;
 use crate::pack_bridge::{InterfaceHash, MetadataWithHashes, Value, ValueType};
 
@@ -167,7 +166,7 @@ pub enum TheaterCommand {
         manifest: Option<ManifestConfig>,
         init_state: Value,
         response_tx: oneshot::Sender<std::result::Result<TheaterId, crate::errors::SpawnError>>,
-        subscription_tx: Option<Sender<(TheaterId, ChainEvent)>>,
+        subscription_tx: Option<crate::chain::ChainSubscription>,
         /// Id of the actor that spawned this one, forwarded to the runtime-wide
         /// spawn feed as birth telemetry. `None` for top-level actors. The
         /// runtime retains no lineage of its own (supervision lives in the
@@ -194,7 +193,7 @@ pub enum TheaterCommand {
         manifest: Option<ManifestConfig>,
         init_state: Value,
         response_tx: oneshot::Sender<std::result::Result<TheaterId, crate::errors::SpawnError>>,
-        subscription_tx: Option<Sender<(TheaterId, ChainEvent)>>,
+        subscription_tx: Option<crate::chain::ChainSubscription>,
         /// See [`Self::SpawnActor::parent_id`] — birth telemetry only.
         parent_id: Option<TheaterId>,
     },
@@ -342,21 +341,21 @@ pub enum TheaterCommand {
     /// place before the terminal event or is told why not.
     SubscribeToActor {
         actor_id: TheaterId,
-        event_tx: Sender<(TheaterId, ChainEvent)>,
+        event_tx: crate::chain::ChainSubscription,
         response_tx: Option<oneshot::Sender<SubscribeReply>>,
     },
 
     /// # Unsubscribe a previously-registered chain subscriber
     ///
     /// Removes the subscriber that points at `event_tx` from `actor_id`'s
-    /// chain. Identity is by `tokio::sync::mpsc::Sender::same_channel` —
-    /// the sender passed here must be a clone of the same Sender originally
+    /// chain. Identity is by `ChainSubscription::same_channel` —
+    /// the subscription passed here must be a clone of the one originally
     /// registered via `SubscribeToActor` (or via `SpawnActor`'s
     /// `subscription_tx`). A no-op if the chain has no matching subscriber
     /// or the actor is no longer running.
     UnsubscribeFromActor {
         actor_id: TheaterId,
-        event_tx: Sender<(TheaterId, ChainEvent)>,
+        event_tx: crate::chain::ChainSubscription,
     },
 
     /// # A fate-linked peer terminated — stop the linking actor
