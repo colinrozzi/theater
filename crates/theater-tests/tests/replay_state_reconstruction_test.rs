@@ -84,7 +84,7 @@ async fn setup_actor(
     theater_tx: &mpsc::UnboundedSender<TheaterCommand>,
     name: &str,
     manifest: ManifestConfig,
-    event_tx: mpsc::Sender<(TheaterId, ChainEvent)>,
+    event_tx: theater::chain::ChainSubscription,
 ) -> TheaterId {
     let wasm_bytes = std::fs::read(state_test_wasm_path()).unwrap_or_else(|e| {
         panic!(
@@ -133,7 +133,7 @@ async fn get_actor_state(
 
 /// Drain chain events until the subscription goes idle.
 async fn collect_events(
-    rx: &mut mpsc::Receiver<(TheaterId, ChainEvent)>,
+    rx: &mut theater::chain::ChainReceiver,
     idle: Duration,
     max: Duration,
 ) -> Vec<ChainEvent> {
@@ -194,7 +194,7 @@ async fn replay_reconstructs_in_module_state_full_runtime() {
     ));
 
     // ---- Record run: drive the actor through the full runtime ----
-    let (rec_ev_tx, mut rec_ev_rx) = mpsc::channel(256);
+    let (rec_ev_tx, mut rec_ev_rx) = theater::chain::chain_subscription(256);
     let record_id = setup_actor(
         &theater_tx,
         "state-test-record",
@@ -280,7 +280,7 @@ async fn replay_reconstructs_in_module_state_full_runtime() {
     // only — real long-lived runtimes like the supervisor never go empty.)
 
     // ---- Replay run: a fresh actor in replay mode, driven by the chain ----
-    let (rep_ev_tx, mut rep_ev_rx) = mpsc::channel(256);
+    let (rep_ev_tx, mut rep_ev_rx) = theater::chain::chain_subscription(256);
     let replay_id = setup_actor(
         &theater_tx,
         "state-test-replay",

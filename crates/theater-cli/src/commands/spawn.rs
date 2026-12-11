@@ -229,7 +229,7 @@ async fn run(args: &SpawnArgs, ctx: &CommandContext, call_init: bool) -> Result<
     .map_err(|e| CliError::server_error(format!("Failed to create runtime: {}", e)))?;
 
     // Set up global event subscription (receives events from ALL actors)
-    let (global_events_tx, mut global_events_rx) = mpsc::channel(256);
+    let (global_events_tx, mut global_events_rx) = theater::chain::chain_subscription(256);
     runtime.add_global_subscription(global_events_tx);
 
     // Spawn the runtime event loop in a background task
@@ -351,7 +351,20 @@ async fn run(args: &SpawnArgs, ctx: &CommandContext, call_init: bool) -> Result<
             // Global event subscription (all actors). The root actor's exit is
             // its terminal chain event — decode the cause to print its final
             // result / error, mirroring the old supervisor-notification path.
-            event = global_events_rx.recv() => {
+            event = global_events_rx.recv_delivery() => {
+                let event = match event {
+                    Some(theater::chain::ChainDelivery::Event(actor, chain_event)) => {
+                        Some((actor, chain_event))
+                    }
+                    // this reader fell behind and the chain went on without it
+                    Some(theater::chain::ChainDelivery::Gap { actor, dropped }) => {
+                        if args.events {
+                            eprintln!("({dropped} events from {actor} not shown: the reader fell behind)");
+                        }
+                        continue;
+                    }
+                    None => None,
+                };
                 if let Some((event_actor_id, chain_event)) = event {
                     // Output events if --events mode is enabled
                     // (Actor logs are printed directly by SelfHandler, not extracted here)

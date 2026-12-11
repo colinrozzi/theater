@@ -156,7 +156,7 @@ pub struct TheaterRuntime<E: crate::executor::Spawn> {
     /// newly created `StateChain` at spawn time. Useful for top-level
     /// observers (CLI log streaming, embedded debug consoles) that
     /// multiplex events from many actors and need to attribute them.
-    global_subscribers: Vec<Sender<(TheaterId, ChainEvent)>>,
+    global_subscribers: Vec<crate::chain::ChainSubscription>,
 }
 
 /// # ActorProcess
@@ -294,11 +294,10 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
     /// Existing chains are NOT retroactively updated — for that, use
     /// `TheaterCommand::SubscribeToActor` per actor_id.
     ///
-    /// Each chain dispatches to this sender with `.send().await`, so delivery
-    /// is strict: nothing is dropped, and a slow reader slows every actor it
-    /// watches, which here is every actor. Drain the receiver promptly (or
-    /// forward from a drainer task into your own queue).
-    pub fn add_global_subscription(&mut self, tx: Sender<(TheaterId, ChainEvent)>) {
+    /// Chains offer each event without waiting, so a slow reader slows no
+    /// actor: it misses events instead, and is told so with a
+    /// `ChainDelivery::Gap` (`ChainReceiver::recv_delivery`).
+    pub fn add_global_subscription(&mut self, tx: crate::chain::ChainSubscription) {
         self.global_subscribers.push(tx);
     }
 
@@ -842,7 +841,7 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
         manifest: Option<ManifestConfig>,
         init_state: Value,
         call_init: bool,
-        subscription_tx: Option<Sender<(TheaterId, ChainEvent)>>,
+        subscription_tx: Option<crate::chain::ChainSubscription>,
         parent_id: Option<TheaterId>,
         response_tx: oneshot::Sender<std::result::Result<TheaterId, SpawnError>>,
     ) {

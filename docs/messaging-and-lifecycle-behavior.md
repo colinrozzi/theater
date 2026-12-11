@@ -429,3 +429,64 @@ Checked on branch `tcp-peer-cert-sha256` (ticket 0325, 2026-12-07), test
   owned by this actor".
 - This is what a client signs over when it verifies the server by CA rather
   than by `pin_sha256`, which already names the hash (root's way in, hosts).
+
+## 9. Handler setup before init, and lifecycle draining (edb7ad4d)
+
+Found 2026-12-11 on server2's one-CPU boot (two child inits hung forever) and
+reproduced on a one-core daemon (`taskset`), theater 82a4106.
+
+- **A handler's `init` runs before its actor's init.** The runtime calls each
+  handler's `setup()` while starting the actor (`ActorRuntime::start_handlers`,
+  `crates/theater/src/actor/runtime.rs`), so `Handler::init`, the synchronous
+  part, has run before the actor is Running. Only the future `setup()` returns
+  (`run()`) is spawned. Before, the whole `setup()` was spawned, and on a single
+  worker its first poll could come after the actor's init had already called
+  the handler. The timer's `set-interval` then found no actor handle, and a Wisp
+  package's start reported "no timer". Test:
+  `actor::runtime::tests::handler_init_runs_before_start_handlers_returns`.
+- **An actor holds its instance's write lock for a whole call**, init included
+  (the operation loop's `CallFunctionPack`). So a handler's task must never
+  wait on the instance before doing work that someone else waits on.
+- **The lifecycle handler drains at once.** Its drainer reads its chain-event
+  channel (1024 slots), which carries its own actor's events and, through
+  `SubscribeToActor`, those of every actor it links or monitors. Chains send
+  to subscribers with `send().await` (back-pressure), so a drainer that stops
+  freezes every actor feeding it once the channel is full. It used to look up
+  the `handle-actor-event` export, under the instance lock, before draining. An
+  actor's init (root's autostart, say) held that lock, and after 1024 events
+  the subjects, and the init through them, blocked for good. Now the deliverer,
+  the half that calls into wasm, looks it up at its first delivery. Its queue
+  is bounded (`DELIVERY_QUEUE_CAP`, 256, then counted drops reported as
+  `monitor-dropped:N`). Test: `tests::drains_subjects_while_its_actor_instance_is_held`
+  (theater-handler-lifecycle).
+- Since §10, a subscriber that stops reading no longer stalls anyone at all.
+
+## 10. Chain delivery never blocks the writer (7b82e9a7)
+
+`crates/theater/src/chain/mod.rs`, 2026-12-11. Before, a chain sent each event
+to each subscriber with `send().await`, so any subscriber that stopped reading
+froze the actor writing the events: another actor's lifecycle handler (a monitor
+or link, through `SubscribeToActor`), or a CLI reading the global subscription.
+
+- **Offered, not awaited.** Each event goes to each subscriber with `try_send`.
+  A subscriber whose channel is full misses it.
+- **What a subscriber missed, it is told.** A run of misses ends with
+  `ChainDelivery::Gap { actor, dropped }` in its channel, in place, before the
+  next event it gets. `dropped` is exactly the events it missed.
+- **A terminal event is never missed.** If the channel is full, it goes, after
+  any open gap, on the subscription's control channel, which never fills. That
+  channel holds at most a gap and a terminal per actor, and past
+  `CONTROL_CEILING` (4096) the subscriber is evicted with an error, since only a
+  bug gets there.
+- **Reading.** `ChainReceiver::recv_delivery()` gives events and gaps, the
+  control channel first. `recv()` passes over gaps, for subscribers that don't
+  need them. A subscription is made with `chain::chain_subscription(capacity)`.
+- **Each consumer.** Lifecycle reports a subject's gap to its actor as
+  `monitor-dropped:N` before the subject's next delivery, and still delivers
+  its death. Replay treats a gap as a divergence, since it can't verify past
+  one. spawn-and-wait always gets its child's terminal event. The CLI prints the
+  gap (with `--events`). Every gap logs one warning, with the actor and the
+  count.
+- **Tests:** `chain::tests` (theater), and
+  `tests::a_chain_gap_is_reported_with_the_subjects_next_delivery`
+  (theater-handler-lifecycle).

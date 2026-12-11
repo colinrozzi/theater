@@ -369,7 +369,7 @@ async fn test_shutdown_runtime_drains_all_actors() {
     ));
 
     // Global subscription: observe terminal events to prove graceful teardown.
-    let (events_tx, mut events_rx) = mpsc::channel(256);
+    let (events_tx, mut events_rx) = theater::chain::chain_subscription(256);
 
     let runtime_handle = tokio::spawn(async move {
         let mut runtime = theater::theater_runtime::TheaterRuntime::new(

@@ -81,7 +81,7 @@ async fn drive_handle_send(
     let chain = Arc::new(SyncRwLock::new(StateChain::new(actor_id)));
 
     // Capture emitted chain events (StateChain retains nothing; it dispatches).
-    let (ev_tx, mut ev_rx) = mpsc::channel::<(TheaterId, ChainEvent)>(1024);
+    let (ev_tx, mut ev_rx) = theater::chain::chain_subscription(1024);
     chain.write().await.add_subscriber(ev_tx);
 
     let interceptor = make_interceptor(chain.clone());
@@ -145,7 +145,7 @@ async fn drive_handle_send(
 
     // Drain the emitted events (all dispatched synchronously during the call).
     let mut events = Vec::new();
-    while let Ok((_, ev)) = ev_rx.try_recv() {
+    while let Some((_, ev)) = ev_rx.try_recv() {
         events.push(ev);
     }
 

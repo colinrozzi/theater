@@ -17,7 +17,7 @@ use tokio::sync::RwLock;
 /// on the chain before invoking `setup`. Most handlers ignore this
 /// receiver — the replay handler is the only consumer that actively
 /// reads it for streaming hash verification.
-pub type HandlerEventReceiver = mpsc::Receiver<(TheaterId, ChainEvent)>;
+pub type HandlerEventReceiver = crate::chain::ChainReceiver;
 
 /// Shared reference to an actor instance for handlers that need direct store access
 pub type SharedActorInstance = Arc<RwLock<Option<PackInstance>>>;

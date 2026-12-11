@@ -156,13 +156,9 @@ impl ActorStore {
     /// Subscribe to events as they are recorded to the chain.
     ///
     /// Registers `tx` as a subscriber on the actor's chain. Each new event
-    /// is dispatched as `(actor_id, event)` via `.send().await` — see
-    /// [`crate::chain::StateChain`] docs for the back-pressure / best-effort
-    /// tradeoff.
-    pub async fn subscribe_to_events(
-        &self,
-        tx: tokio::sync::mpsc::Sender<(crate::TheaterId, ChainEvent)>,
-    ) {
+    /// is offered without waiting; a subscriber that falls behind is told what
+    /// it missed (see [`crate::chain::StateChain`]).
+    pub async fn subscribe_to_events(&self, tx: crate::chain::ChainSubscription) {
         let mut chain = self.chain.write().await;
         chain.add_subscriber(tx);
     }
