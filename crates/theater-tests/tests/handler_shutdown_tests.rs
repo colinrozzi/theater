@@ -43,7 +43,7 @@ fn create_mock_actor_instance() -> SharedActorInstance {
 
 /// Create a mock chain-event receiver — handlers don't read it in these tests.
 fn create_mock_event_rx() -> theater::handler::HandlerEventReceiver {
-    let (tx, rx) = tokio::sync::mpsc::channel(10);
+    let (tx, rx) = theater::chain::chain_subscription(10);
     drop(tx); // We don't need the sender for these tests
     rx
 }

@@ -721,7 +721,7 @@ async fn mutual_plain_monitors_stay_responsive() {
 fn subscribe(
     theater_tx: &mpsc::UnboundedSender<TheaterCommand>,
     actor_id: theater::id::TheaterId,
-    event_tx: mpsc::Sender<(theater::id::TheaterId, theater::chain::ChainEvent)>,
+    event_tx: theater::chain::ChainSubscription,
 ) -> oneshot::Receiver<SubscribeReply> {
     let (tx, rx) = oneshot::channel();
     theater_tx
@@ -746,7 +746,7 @@ async fn subscribe_to_actor_replies_and_delivers_one_terminal() {
     let theater_tx = start_runtime();
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    let (event_tx, mut event_rx) = mpsc::channel(1024);
+    let (event_tx, mut event_rx) = theater::chain::chain_subscription(1024);
     let reply = subscribe(
         &theater_tx,
         theater::id::TheaterId::generate(),
@@ -807,7 +807,7 @@ async fn subscribe_during_teardown_is_already_terminated() {
             response_tx: stop_tx,
         })
         .expect("send StopActor");
-    let (event_tx, _event_rx) = mpsc::channel(16);
+    let (event_tx, _event_rx) = theater::chain::chain_subscription(16);
     let reply = subscribe(&theater_tx, subject, event_tx);
     assert_eq!(
         reply.await.expect("reply"),

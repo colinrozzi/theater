@@ -137,6 +137,23 @@ impl ChainReceiver {
         }
     }
 
+    /// The next event already waiting, passing over gaps; `None` if there is
+    /// none now. Doesn't wait.
+    pub fn try_recv(&mut self) -> Option<(TheaterId, ChainEvent)> {
+        loop {
+            let delivery = match self.control.try_recv() {
+                Ok(d) => {
+                    self.control_len.fetch_sub(1, Ordering::SeqCst);
+                    d
+                }
+                Err(_) => self.events.try_recv().ok()?,
+            };
+            if let ChainDelivery::Event(actor, event) = delivery {
+                return Some((actor, event));
+            }
+        }
+    }
+
     /// The next event, passing over gaps; `None` once every sender is gone.
     /// For a subscriber that doesn't need to know what it missed.
     pub async fn recv(&mut self) -> Option<(TheaterId, ChainEvent)> {
