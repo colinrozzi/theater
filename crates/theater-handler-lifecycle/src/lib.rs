@@ -200,66 +200,7 @@ impl Handler for LifecycleHandler {
                 async move {
                     let terminated = any_termination();
                     while let Some(delivery) = event_rx.recv_delivery().await {
-                        let (subject_id, event) = match delivery {
-                            ChainDelivery::Event(subject_id, event) => (subject_id, event),
-                            // events this subject's chain couldn't give us (our
-                            // channel was full): reported to the actor as
-                            // monitor-dropped:N before its next delivery
-                            ChainDelivery::Gap { actor, dropped } => {
-                                queue.lock().unwrap().note_dropped(actor, dropped);
-                                continue;
-                            }
-                        };
-                        // The Pattern does all filtering: `link` and a bare
-                        // `monitor` key on termination, `monitor-filtered` on
-                        // the caller's pattern. Every delivered event is
-                        // decoded and matched.
-                        let value = match decode_chain_event_payload(&event.data) {
-                            Some(payload) => Value::from(payload),
-                            None => continue,
-                        };
-                        let is_terminal = terminated.matches(&value);
-                        let matched: Vec<Target> = {
-                            let mut subs = subs.lock().unwrap();
-                            let matched = subs
-                                .get(&subject_id)
-                                .map(|list| {
-                                    list.iter()
-                                        .filter(|s| s.filter.iter().any(|p| p.matches(&value)))
-                                        .map(|s| s.target.clone())
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            // The terminal event is the subject's last: forget
-                            // it, so a later link/monitor of it asks the runtime
-                            // again (and gets `err`) instead of silently reusing
-                            // a dead subscription.
-                            if is_terminal {
-                                subs.remove(&subject_id);
-                            }
-                            matched
-                        };
-                        let mut deliver = false;
-                        for target in matched {
-                            match target {
-                                Target::StopSelf => {
-                                    // Fate: this actor is peer-killed by `subject_id`.
-                                    let me = *self_id.lock().unwrap();
-                                    if let Some(me) = me {
-                                        let _ = theater_tx.send(TheaterCommand::PeerTerminated {
-                                            actor_id: me,
-                                            peer: subject_id,
-                                        });
-                                    }
-                                }
-                                // whether the actor exports the callback is the
-                                // deliverer's to find out, never the drainer's
-                                Target::DeliverToWasm => deliver = true,
-                            }
-                        }
-                        // One delivery per event, however many monitors of
-                        // this subject matched it.
-                        if deliver && queue.lock().unwrap().push(subject_id, event, is_terminal) {
+                        if drain_one(delivery, &terminated, &subs, &queue, &self_id, &theater_tx) {
                             notify.notify_one();
                         }
                     }
@@ -537,6 +478,84 @@ impl DeliveryQueue {
     }
 }
 
+/// One delivery from the chains this actor watches: act on links at once, and
+/// queue what its monitors should be given. Returns whether a delivery was
+/// queued (the deliverer is then woken).
+///
+/// A subject's terminal event can come before its earlier events that were
+/// still queued: a terminal that didn't fit in the channel comes on the
+/// control channel, which is read first (7b82e9a7). Its subscriptions are
+/// dropped when it is seen, so nothing of that subject is matched after it,
+/// and a watcher never gets a dead actor's events after its death.
+fn drain_one(
+    delivery: ChainDelivery,
+    terminated: &Pattern,
+    subs: &Subs,
+    queue: &Mutex<DeliveryQueue>,
+    self_id: &Mutex<Option<TheaterId>>,
+    theater_tx: &UnboundedSender<TheaterCommand>,
+) -> bool {
+    let (subject_id, event) = match delivery {
+        ChainDelivery::Event(subject_id, event) => (subject_id, event),
+        // events this subject's chain couldn't give us (our channel was full):
+        // reported to the actor as monitor-dropped:N before its next delivery,
+        // if it is still watched (after its death there is none to come)
+        ChainDelivery::Gap { actor, dropped } => {
+            if subs.lock().unwrap().contains_key(&actor) {
+                queue.lock().unwrap().note_dropped(actor, dropped);
+            }
+            return false;
+        }
+    };
+    // The Pattern does all filtering: `link` and a bare `monitor` key on
+    // termination, `monitor-filtered` on the caller's pattern. Every delivered
+    // event is decoded and matched.
+    let value = match decode_chain_event_payload(&event.data) {
+        Some(payload) => Value::from(payload),
+        None => return false,
+    };
+    let is_terminal = terminated.matches(&value);
+    let matched: Vec<Target> = {
+        let mut subs = subs.lock().unwrap();
+        let matched = subs
+            .get(&subject_id)
+            .map(|list| {
+                list.iter()
+                    .filter(|s| s.filter.iter().any(|p| p.matches(&value)))
+                    .map(|s| s.target.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        // The terminal event is the subject's last: forget it, so a later
+        // link/monitor of it asks the runtime again (and gets `err`) instead of
+        // silently reusing a dead subscription.
+        if is_terminal {
+            subs.remove(&subject_id);
+        }
+        matched
+    };
+    let mut deliver = false;
+    for target in matched {
+        match target {
+            Target::StopSelf => {
+                // Fate: this actor is peer-killed by `subject_id`.
+                let me = *self_id.lock().unwrap();
+                if let Some(me) = me {
+                    let _ = theater_tx.send(TheaterCommand::PeerTerminated {
+                        actor_id: me,
+                        peer: subject_id,
+                    });
+                }
+            }
+            // whether the actor exports the callback is the deliverer's to find
+            // out, never the drainer's
+            Target::DeliverToWasm => deliver = true,
+        }
+    }
+    // One delivery per event, however many monitors of this subject matched.
+    deliver && queue.lock().unwrap().push(subject_id, event, is_terminal)
+}
+
 /// Call the actor's `handle-actor-event(subject, event-type, data)`.
 async fn deliver_to_wasm(
     actor_handle: &ActorHandle,
@@ -736,6 +755,64 @@ mod tests {
             lifecycle_handlers_interface().name(),
             "theater:simple/lifecycle-handlers"
         );
+    }
+
+    /// 7b82e9a7 (lux): a subject's terminal can come before its earlier
+    /// events still queued (the control channel is read first). Once the
+    /// death is seen, nothing more of that subject reaches the actor: not its
+    /// stale events, not a gap.
+    #[test]
+    fn nothing_of_a_subject_is_delivered_after_its_death() {
+        use theater::events::lifecycle::{ActorLifecycleEvent, TerminationCause};
+        use theater::events::{ChainEventData, ChainEventPayload};
+        let lifecycle = |e: ActorLifecycleEvent| {
+            ChainEventData {
+                event_type: e.event_type().into(),
+                data: ChainEventPayload::Lifecycle(e),
+            }
+            .to_chain_event(None)
+        };
+        let subject = TheaterId::generate();
+        let subs: Subs = Arc::new(Mutex::new(HashMap::new()));
+        subs.lock().unwrap().insert(
+            subject,
+            vec![LocalSub {
+                filter: vec![any_lifecycle_event()],
+                target: Target::DeliverToWasm,
+            }],
+        );
+        let queue = Mutex::new(DeliveryQueue::default());
+        let self_id = Mutex::new(None);
+        let (theater_tx, _theater_rx) = mpsc::unbounded_channel();
+        let terminated = any_termination();
+        let take = |d| drain_one(d, &terminated, &subs, &queue, &self_id, &theater_tx);
+
+        // the death first, from the control channel
+        assert!(take(ChainDelivery::Event(
+            subject,
+            lifecycle(ActorLifecycleEvent::Terminated {
+                cause: TerminationCause::Stopped
+            })
+        )));
+        // then what was still queued: its older events, and a gap
+        assert!(!take(ChainDelivery::Event(
+            subject,
+            lifecycle(ActorLifecycleEvent::Paused)
+        )));
+        assert!(!take(ChainDelivery::Event(
+            subject,
+            lifecycle(ActorLifecycleEvent::Resumed)
+        )));
+        assert!(!take(ChainDelivery::Gap {
+            actor: subject,
+            dropped: 5
+        }));
+
+        let mut queue = queue.into_inner().unwrap();
+        let (_, event, dropped) = queue.pop().unwrap();
+        assert_eq!(event.event_type, "terminated");
+        assert_eq!(dropped, 0, "a gap after the death isn't reported");
+        assert!(queue.pop().is_none(), "nothing after the death");
     }
 
     /// 7b82e9a7: a gap in a subject's chain (our channel was full) is
