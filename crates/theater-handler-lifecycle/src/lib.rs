@@ -186,19 +186,6 @@ impl Handler for LifecycleHandler {
                 return Ok(());
             };
 
-            // Does this actor implement the monitor callback? (Only gates the
-            // DeliverToWasm arm; StopSelf needs no export.)
-            let has_callback = {
-                let mut guard = actor_instance.write().await;
-                match guard.as_mut() {
-                    Some(inst) => inst
-                        .has_export("theater:simple/lifecycle-handlers", "handle-actor-event")
-                        .await
-                        .unwrap_or(false),
-                    None => false,
-                }
-            };
-
             // Two halves, so a watcher's wasm never back-pressures its subjects
             // (theater#235 §1.2). The drainer reads the chain channel
             // continuously, matches in the host, acts on links at once, and
@@ -254,7 +241,9 @@ impl Handler for LifecycleHandler {
                                         });
                                     }
                                 }
-                                Target::DeliverToWasm => deliver = has_callback,
+                                // whether the actor exports the callback is the
+                                // deliverer's to find out, never the drainer's
+                                Target::DeliverToWasm => deliver = true,
                             }
                         }
                         // One delivery per event, however many monitors of
@@ -267,12 +256,39 @@ impl Handler for LifecycleHandler {
             };
 
             let deliverer = async move {
+                // Does this actor implement the monitor callback? Asked at the
+                // first delivery, here and not in the drainer: it takes the
+                // instance lock, which the actor's init holds for its whole
+                // call, and a drainer waiting on it stops draining, so the
+                // subjects' chains back up and freeze them (edb7ad4d).
+                let mut has_callback: Option<bool> = None;
                 loop {
                     let next = queue.lock().unwrap().pop();
                     let Some((subject_id, event, dropped)) = next else {
                         notify.notified().await;
                         continue;
                     };
+                    let has = match has_callback {
+                        Some(has) => has,
+                        None => {
+                            let mut guard = actor_instance.write().await;
+                            let has = match guard.as_mut() {
+                                Some(inst) => inst
+                                    .has_export(
+                                        "theater:simple/lifecycle-handlers",
+                                        "handle-actor-event",
+                                    )
+                                    .await
+                                    .unwrap_or(false),
+                                None => false,
+                            };
+                            has_callback = Some(has);
+                            has
+                        }
+                    };
+                    if !has {
+                        continue;
+                    }
                     if dropped > 0 {
                         deliver_to_wasm(
                             &actor_handle,
@@ -702,5 +718,50 @@ mod tests {
             lifecycle_handlers_interface().name(),
             "theater:simple/lifecycle-handlers"
         );
+    }
+
+    /// edb7ad4d: the drainer never waits on the actor's instance. Its init
+    /// holds the instance's write lock for the whole call; a drainer waiting
+    /// on it left the subjects' chains (which send with back-pressure) full
+    /// after 1024 events, freezing them, and through them the init.
+    #[tokio::test(flavor = "current_thread")]
+    async fn drains_subjects_while_its_actor_instance_is_held() {
+        let (theater_tx, _theater_rx) = mpsc::unbounded_channel();
+        let mut handler = LifecycleHandler::new(theater_tx);
+        let subject_chain = handler.event_tx.clone();
+        let (op_tx, _op_rx) = mpsc::channel(4);
+        let (info_tx, _info_rx) = mpsc::channel(4);
+        let (ctrl_tx, _ctrl_rx) = mpsc::channel(4);
+        let instance: SharedActorInstance = Arc::new(tokio::sync::RwLock::new(None));
+        let mut shutdown = theater::shutdown::ShutdownController::new();
+        let (_own_chain_tx, own_chain_rx) = mpsc::channel(1);
+
+        // the actor's init, mid-call
+        let held = instance.clone().write_owned().await;
+        tokio::spawn(handler.setup(
+            ActorHandle::new(op_tx, info_tx, ctrl_tx),
+            instance.clone(),
+            shutdown.subscribe(),
+            own_chain_rx,
+        ));
+
+        let event = ChainEvent {
+            hash: vec![],
+            parent_hash: None,
+            event_type: "subject-event".into(),
+            data: vec![],
+        };
+        let subject = TheaterId::generate();
+        let sent = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for _ in 0..3000 {
+                subject_chain.send((subject, event.clone())).await.unwrap();
+            }
+        })
+        .await;
+        assert!(
+            sent.is_ok(),
+            "a subject's chain blocked while the watcher's instance was held"
+        );
+        drop(held);
     }
 }

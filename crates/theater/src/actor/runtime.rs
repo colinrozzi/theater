@@ -536,14 +536,37 @@ impl ActorRuntime {
         }
 
         // Set up handlers - use the shutdown_controller created earlier
+        let handler_tasks = Self::start_handlers(
+            handlers,
+            &actor_handle,
+            &actor_instance_wrapper,
+            &mut shutdown_controller,
+            &chain,
+            &executor,
+        )
+        .await;
+
+        Ok((shutdown_controller, handler_tasks, actor_metadata))
+    }
+
+    /// Start each handler: subscribe it to the actor's chain, call its
+    /// `setup()` (so `Handler::init`, its synchronous part, has run when this
+    /// returns), and spawn the future that returns, its `run()` loop. The
+    /// actor is set Running, and its init called, only after this.
+    async fn start_handlers<E: crate::executor::Spawn>(
+        handlers: Vec<Box<dyn crate::handler::Handler>>,
+        actor_handle: &ActorHandle,
+        actor_instance_wrapper: &Arc<RwLock<Option<PackInstance>>>,
+        shutdown_controller: &mut ShutdownController,
+        chain: &Arc<RwLock<StateChain>>,
+        executor: &E,
+    ) -> Vec<E::Handle> {
         let mut handler_tasks: Vec<E::Handle> = vec![];
-        let handler_actor_handle = actor_handle.clone();
-        let handlers_count = handlers.len();
-        debug!("Setting up {} handlers", handlers_count);
+        debug!("Setting up {} handlers", handlers.len());
         for mut handler in handlers {
             let handler_name = handler.name().to_string();
             debug!("Spawning task for handler: {}", handler_name);
-            let actor_handle = handler_actor_handle.clone();
+            let actor_handle = actor_handle.clone();
             let actor_instance = actor_instance_wrapper.clone();
             let shutdown_receiver = shutdown_controller.subscribe();
             // Per-handler chain subscription: a small mpsc whose sender is
@@ -556,12 +579,17 @@ impl ActorRuntime {
                 let mut chain_guard = chain.write().await;
                 chain_guard.add_subscriber(handler_event_tx);
             }
+            // Call setup() here, not inside the task: its synchronous part (a
+            // handler storing its actor handle, say) then runs before the actor
+            // is Running and its init can call in. Spawned, it waited for the
+            // task's first poll, which on a single worker can come after init
+            // has started (edb7ad4d: the timer's set-interval found no handle).
+            let setup = handler.setup(actor_handle, actor_instance, shutdown_receiver, event_rx);
             let handler_task = executor.spawn(Box::pin(async move {
+                // the handler lives as long as its setup future, as before
+                let _handler = handler;
                 debug!("Handler task running: {}", handler_name);
-                if let Err(e) = handler
-                    .setup(actor_handle, actor_instance, shutdown_receiver, event_rx)
-                    .await
-                {
+                if let Err(e) = setup.await {
                     error!("Handler '{}' setup() failed: {:?}", handler_name, e);
                 } else {
                     debug!("Handler '{}' setup() completed", handler_name);
@@ -569,8 +597,7 @@ impl ActorRuntime {
             }));
             handler_tasks.push(handler_task);
         }
-
-        Ok((shutdown_controller, handler_tasks, actor_metadata))
+        handler_tasks
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1172,5 +1199,105 @@ impl ActorRuntime {
         };
 
         Ok(results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::executor::{BoxedTask, Spawn, TaskError};
+    use crate::handler::{Handler, SharedActorInstance};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+    use std::task::{Context, Poll};
+
+    /// An executor that keeps what it is given and never runs it: a single
+    /// worker busy elsewhere, at its worst.
+    #[derive(Clone, Default)]
+    struct NeverPolls(Arc<Mutex<Vec<BoxedTask>>>);
+
+    struct Held;
+
+    impl Future for Held {
+        type Output = std::result::Result<(), TaskError>;
+        fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+            Poll::Pending
+        }
+    }
+
+    impl SpawnedTask for Held {
+        fn abort(&self) {}
+        fn is_finished(&self) -> bool {
+            false
+        }
+    }
+
+    impl Spawn for NeverPolls {
+        type Handle = Held;
+        fn spawn(&self, task: BoxedTask) -> Held {
+            self.0.lock().unwrap().push(task);
+            Held
+        }
+    }
+
+    /// A handler whose `init` records that it ran, as the timer's stores the
+    /// actor handle its set-interval needs.
+    struct Records(Arc<AtomicBool>);
+
+    impl Handler for Records {
+        fn create_instance(
+            &self,
+            _: Option<&crate::config::actor_manifest::HandlerConfig>,
+        ) -> Box<dyn Handler> {
+            Box::new(Records(self.0.clone()))
+        }
+        fn init(&mut self, _: ActorHandle, _: SharedActorInstance) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+        fn name(&self) -> &str {
+            "records"
+        }
+        fn imports(&self) -> Option<Vec<String>> {
+            None
+        }
+        fn exports(&self) -> Option<Vec<String>> {
+            None
+        }
+    }
+
+    /// edb7ad4d: every handler's `init` has run when its actor's handlers are
+    /// started, even if the executor never gets to their tasks. Spawned whole,
+    /// `setup()` waited for its task's first poll, which on a single worker
+    /// could come after the actor's init had already called the handler.
+    #[tokio::test(flavor = "current_thread")]
+    async fn handler_init_runs_before_start_handlers_returns() {
+        let ran = Arc::new(AtomicBool::new(false));
+        let (op_tx, _op_rx) = mpsc::channel(4);
+        let (info_tx, _info_rx) = mpsc::channel(4);
+        let (ctrl_tx, _ctrl_rx) = mpsc::channel(4);
+        let handle = ActorHandle::new(op_tx, info_tx, ctrl_tx);
+        let instance: Arc<RwLock<Option<PackInstance>>> = Arc::new(RwLock::new(None));
+        let mut shutdown = ShutdownController::new();
+        let chain = Arc::new(RwLock::new(StateChain::new(TheaterId::generate())));
+        let executor = NeverPolls::default();
+
+        let tasks = ActorRuntime::start_handlers(
+            vec![Box::new(Records(ran.clone()))],
+            &handle,
+            &instance,
+            &mut shutdown,
+            &chain,
+            &executor,
+        )
+        .await;
+
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(executor.0.lock().unwrap().len(), 1, "its run() is spawned");
+        assert!(
+            ran.load(Ordering::SeqCst),
+            "the handler's init hadn't run, though the actor would be Running"
+        );
     }
 }

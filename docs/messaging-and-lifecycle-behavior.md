@@ -429,3 +429,37 @@ Checked on branch `tcp-peer-cert-sha256` (ticket 0325, 2026-12-07), test
   owned by this actor".
 - This is what a client signs over when it verifies the server by CA rather
   than by `pin_sha256`, which already names the hash (root's way in, hosts).
+
+## 9. Handler setup before init, and lifecycle draining (edb7ad4d)
+
+Found 2026-12-11 on server2's one-CPU boot (two child inits hung forever) and
+reproduced on a one-core daemon (`taskset`), theater 82a4106.
+
+- **A handler's `init` runs before its actor's init.** The runtime calls each
+  handler's `setup()` while starting the actor (`ActorRuntime::start_handlers`,
+  `crates/theater/src/actor/runtime.rs`), so `Handler::init`, the synchronous
+  part, has run before the actor is Running. Only the future `setup()` returns
+  (`run()`) is spawned. Before, the whole `setup()` was spawned, and on a single
+  worker its first poll could come after the actor's init had already called
+  the handler. The timer's `set-interval` then found no actor handle, and a Wisp
+  package's start reported "no timer". Test:
+  `actor::runtime::tests::handler_init_runs_before_start_handlers_returns`.
+- **An actor holds its instance's write lock for a whole call**, init included
+  (the operation loop's `CallFunctionPack`). So a handler's task must never
+  wait on the instance before doing work that someone else waits on.
+- **The lifecycle handler drains at once.** Its drainer reads its chain-event
+  channel (1024 slots), which carries its own actor's events and, through
+  `SubscribeToActor`, those of every actor it links or monitors. Chains send
+  to subscribers with `send().await` (back-pressure), so a drainer that stops
+  freezes every actor feeding it once the channel is full. It used to look up
+  the `handle-actor-event` export, under the instance lock, before draining. An
+  actor's init (root's autostart, say) held that lock, and after 1024 events
+  the subjects, and the init through them, blocked for good. Now the deliverer,
+  the half that calls into wasm, looks it up at its first delivery. Its queue
+  is bounded (`DELIVERY_QUEUE_CAP`, 256, then counted drops reported as
+  `monitor-dropped:N`). Test: `tests::drains_subjects_while_its_actor_instance_is_held`
+  (theater-handler-lifecycle).
+- **Still open:** any subscriber that stops reading can stall the actor it
+  subscribes to, since the chain applies back-pressure. Making delivery
+  non-blocking needs a gap signal (a monitor must not silently miss a death),
+  so it is its own change.
