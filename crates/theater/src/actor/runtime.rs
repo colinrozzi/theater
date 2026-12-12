@@ -377,6 +377,7 @@ impl ActorRuntime {
             PackInstance::new(name.clone(), instance, actor_store, wasm_bytes.clone());
         usage.set_memory(actor_instance.memory_size());
         actor_instance.usage = usage;
+        actor_instance.module = Some(module);
 
         debug!("PackInstance created successfully");
         debug!(
