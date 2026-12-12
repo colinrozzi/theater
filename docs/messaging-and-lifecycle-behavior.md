@@ -429,3 +429,34 @@ Checked on branch `tcp-peer-cert-sha256` (ticket 0325, 2026-12-07), test
   owned by this actor".
 - This is what a client signs over when it verifies the server by CA rather
   than by `pin_sha256`, which already names the hash (root's way in, hosts).
+
+## 9. What an actor's stop gives back to the process (06b8bc6502ea)
+
+Measured 2026-12-12 on theater-repl v0.1.87 (a private daemon) and on branch
+`ticket-06b8bc6502ea`, `theater/src/pack_bridge.rs` (`CachingPackRuntime`),
+tests `module_cache_drops_unheld_modules_on_a_miss` and
+`module_cache_hits_on_identical_bytes`.
+
+- **The instance's linear memory is returned at stop.** A Wisp session grown
+  to a 32 MB heap put VmRSS at 130 MB; `stop` brought it back to 72 MB, and
+  six stop/start/grow cycles on the same package stayed flat (72.0 MB after
+  each stop). wasmtime's default on-demand allocator unmaps a memory when its
+  store drops.
+- **Compiled code was not.** `CachingPackRuntime` keeps one compiled module per
+  distinct wasm (sha256 of the bytes). Before this branch, entries lived as
+  long as the runtime, so every package a process had ever run stayed
+  resident: five upgrades to new Wisp packages (1.6 MB wasm each) grew the
+  daemon 81 → 120 MB with nothing running, and its anonymous executable and
+  read-only mappings (compiled code and its metadata) held 44 MB for 7
+  modules. That is the step server2's field-node upgrade left behind
+  (201 → 248 MB, 2026-12-11).
+- **Now** each `PackInstance` holds its module's `Arc` (`module`), and a cache
+  miss first drops every entry only the cache holds. So an upgrade (stop the
+  old bytes, then load new ones) frees the old version's code, and the cache
+  stays the size of what is running. A hit never evicts: actors spawned again
+  and again from the same bytes compile once.
+- **What still stays:** cranelift's compile scratch, freed to glibc malloc but
+  not to the OS. Compiling 18 distinct packages in a row in one process (debug
+  build, cache bounded at one module) rose to ~240 MB and then held there;
+  calling `malloc_trim(0)` after each compile held it at ~160 MB. It is
+  bounded, not a leak.

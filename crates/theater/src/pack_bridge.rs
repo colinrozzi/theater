@@ -176,7 +176,16 @@ where
 ///
 /// The cache key is the SHA-256 of the raw wasm bytes, so invalidation is a
 /// non-issue: different bytes are a different entry, identical bytes are
-/// identical modules. Entries live for the lifetime of this runtime.
+/// identical modules.
+///
+/// Each [`PackInstance`] holds its module's `Arc`, so an entry whose only
+/// owner is the cache belongs to no running actor. A miss (new bytes, e.g. an
+/// in-place upgrade) drops those entries before compiling, which returns their
+/// compiled code to the process: without it every package a runtime ever ran
+/// kept its code resident (~6 MB per Wisp package, measured 2026-12-12), so
+/// each upgrade grew the process for good. Hits never evict, so actors spawned
+/// again and again from the same bytes (one per connection) still compile once
+/// while another uses them, or while no other bytes have been loaded since.
 ///
 /// Cache and engine are deliberately one struct: a `wasmtime::Module` is
 /// engine-scoped, so a cache keyed only by content hash but shared across
@@ -184,7 +193,7 @@ where
 /// that misuse unrepresentable.
 pub struct CachingPackRuntime {
     engine: WasmtimeEngine,
-    modules: std::sync::RwLock<HashMap<[u8; 32], CachedModule>>,
+    modules: std::sync::RwLock<HashMap<[u8; 32], Arc<CachedModule>>>,
 }
 
 impl CachingPackRuntime {
@@ -222,7 +231,7 @@ impl CachingPackRuntime {
     /// Concurrent misses on the same bytes both compile and the last insert
     /// wins — benign (both modules are valid for this engine) and preferable to
     /// holding the write lock across a multi-millisecond cranelift run.
-    pub async fn compile_cached(&self, wasm_bytes: &[u8]) -> Result<(CachedModule, bool)> {
+    pub async fn compile_cached(&self, wasm_bytes: &[u8]) -> Result<(Arc<CachedModule>, bool)> {
         use sha2::{Digest, Sha256};
         let hash: [u8; 32] = Sha256::digest(wasm_bytes).into();
 
@@ -235,11 +244,18 @@ impl CachingPackRuntime {
             return Ok((module.clone(), true));
         }
 
-        let module = self
-            .engine
-            .compile(wasm_bytes)
-            .await
-            .context("Failed to compile WASM module with Pack engine")?;
+        // A miss: forget the modules no instance holds any more.
+        self.modules
+            .write()
+            .expect("module cache lock poisoned")
+            .retain(|_, module| Arc::strong_count(module) > 1);
+
+        let module = Arc::new(
+            self.engine
+                .compile(wasm_bytes)
+                .await
+                .context("Failed to compile WASM module with Pack engine")?,
+        );
         self.modules
             .write()
             .expect("module cache lock poisoned")
@@ -288,6 +304,10 @@ pub struct PackInstance {
     /// What the actor uses (calls, their time, its memory), shared with the
     /// runtime (see [`crate::actor::usage`]).
     pub usage: Arc<crate::actor::usage::UsageCounters>,
+    /// The compiled module this instance came from, held so
+    /// [`CachingPackRuntime`] keeps it cached while the actor runs and can
+    /// drop it once the actor stops.
+    pub module: Option<Arc<CachedModule>>,
 }
 
 impl PackInstance {
@@ -304,6 +324,7 @@ impl PackInstance {
             actor_store,
             wasm_bytes,
             usage: Arc::default(),
+            module: None,
         }
     }
 
@@ -732,7 +753,7 @@ mod tests {
         let wat_a = b"(module)";
         let wat_b = b"(module (func))";
 
-        let (_, hit) = rt.compile_cached(wat_a).await.unwrap();
+        let (a, hit) = rt.compile_cached(wat_a).await.unwrap();
         assert!(!hit, "first load of A must be a miss");
         assert_eq!(rt.cached_module_count(), 1);
 
@@ -740,8 +761,35 @@ mod tests {
         assert!(hit, "second load of A must be a hit");
         assert_eq!(rt.cached_module_count(), 1);
 
-        let (_, hit) = rt.compile_cached(wat_b).await.unwrap();
+        let (_b, hit) = rt.compile_cached(wat_b).await.unwrap();
         assert!(!hit, "different bytes must be a miss");
-        assert_eq!(rt.cached_module_count(), 2);
+        assert_eq!(rt.cached_module_count(), 2, "A is still held, so kept");
+        drop(a);
+    }
+
+    /// An upgrade (stop the old bytes, load new ones) must not keep the old
+    /// module: a miss drops every module no one holds, so the cache stays the
+    /// size of what is running instead of everything ever loaded.
+    #[tokio::test]
+    async fn module_cache_drops_unheld_modules_on_a_miss() {
+        let rt = CachingPackRuntime::new();
+        let versions: Vec<String> = (0..5)
+            .map(|i| format!("(module (func (export \"v{i}\")))"))
+            .collect();
+
+        let (kept, _) = rt.compile_cached(b"(module (memory 1))").await.unwrap();
+        for v in &versions {
+            let (module, hit) = rt.compile_cached(v.as_bytes()).await.unwrap();
+            assert!(!hit);
+            assert_eq!(rt.cached_module_count(), 2, "the held module plus this one");
+            drop(module);
+        }
+
+        // A hit on bytes no one holds still finds them until the next miss.
+        let (_, hit) = rt.compile_cached(versions[4].as_bytes()).await.unwrap();
+        assert!(hit);
+        let (_, hit) = rt.compile_cached(b"(module (memory 1))").await.unwrap();
+        assert!(hit, "a held module is never dropped");
+        drop(kept);
     }
 }
