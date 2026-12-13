@@ -7,6 +7,10 @@ use tokio::sync::mpsc;
 use tracing::{debug, error};
 
 use crate::{error::CliError, CommandContext};
+
+/// The most chain events waiting for the printer (spawn's main loop); past it
+/// they are dropped and counted. A termination is never dropped.
+const FORWARD_CAP: usize = 65536;
 use theater::chain::ChainEvent;
 use theater::events::lifecycle::{ActorLifecycleEvent, TerminationCause};
 use theater::events::{decode_chain_event_payload, ChainEventPayload};
@@ -237,11 +241,28 @@ async fn run(args: &SpawnArgs, ctx: &CommandContext, call_init: bool) -> Result<
     // that spawns children in its init) froze every actor once 256 events
     // were waiting, the init among them, and the CLI never got to read it
     // (edb7ad4d follow-up, host #37: server2's boot with a seventh child).
-    let (forward_tx, mut global_events_rx) = mpsc::unbounded_channel();
+    // The queue is bounded (FORWARD_CAP): past it, events are dropped and
+    // counted, and the count is printed once the loop gets to the next one,
+    // since printing is only a log. A termination is never dropped (the loop
+    // exits on the root's): those go on their own queue, one per actor.
+    let (forward_tx, mut global_events_rx) = mpsc::channel(FORWARD_CAP);
+    let (terminal_tx, mut terminal_rx) = mpsc::unbounded_channel();
+    let not_forwarded = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let not_forwarded_count = not_forwarded.clone();
     tokio::spawn(async move {
         while let Some(event) = chain_events_rx.recv().await {
-            if forward_tx.send(event).is_err() {
-                break;
+            if event.1.event_type == "terminated" {
+                if terminal_tx.send(event).is_err() {
+                    break;
+                }
+                continue;
+            }
+            match forward_tx.try_send(event) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    not_forwarded_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => break,
             }
         }
     });
@@ -365,7 +386,19 @@ async fn run(args: &SpawnArgs, ctx: &CommandContext, call_init: bool) -> Result<
             // Global event subscription (all actors). The root actor's exit is
             // its terminal chain event — decode the cause to print its final
             // result / error, mirroring the old supervisor-notification path.
-            event = global_events_rx.recv() => {
+            event = async {
+                // the queued events first, so a termination comes after them
+                tokio::select! {
+                    biased;
+                    Some(e) = global_events_rx.recv() => Some(e),
+                    Some(e) = terminal_rx.recv() => Some(e),
+                    else => None,
+                }
+            } => {
+                let missed = not_forwarded.swap(0, std::sync::atomic::Ordering::Relaxed);
+                if missed > 0 {
+                    eprintln!("({missed} chain events not printed or saved: the printer fell behind)");
+                }
                 if let Some((event_actor_id, chain_event)) = event {
                     // Output events if --events mode is enabled
                     // (Actor logs are printed directly by SelfHandler, not extracted here)
