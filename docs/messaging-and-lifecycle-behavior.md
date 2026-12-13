@@ -430,39 +430,6 @@ Checked on branch `tcp-peer-cert-sha256` (ticket 0325, 2026-12-07), test
 - This is what a client signs over when it verifies the server by CA rather
   than by `pin_sha256`, which already names the hash (root's way in, hosts).
 
-## 9. Handler setup before init, and lifecycle draining (edb7ad4d)
-
-Found 2026-12-11 on server2's one-CPU boot (two child inits hung forever) and
-reproduced on a one-core daemon (`taskset`), theater 82a4106.
-
-- **A handler's `init` runs before its actor's init.** The runtime calls each
-  handler's `setup()` while starting the actor (`ActorRuntime::start_handlers`,
-  `crates/theater/src/actor/runtime.rs`), so `Handler::init`, the synchronous
-  part, has run before the actor is Running. Only the future `setup()` returns
-  (`run()`) is spawned. Before, the whole `setup()` was spawned, and on a single
-  worker its first poll could come after the actor's init had already called
-  the handler. The timer's `set-interval` then found no actor handle, and a Wisp
-  package's start reported "no timer". Test:
-  `actor::runtime::tests::handler_init_runs_before_start_handlers_returns`.
-- **An actor holds its instance's write lock for a whole call**, init included
-  (the operation loop's `CallFunctionPack`). So a handler's task must never
-  wait on the instance before doing work that someone else waits on.
-- **The lifecycle handler drains at once.** Its drainer reads its chain-event
-  channel (1024 slots), which carries its own actor's events and, through
-  `SubscribeToActor`, those of every actor it links or monitors. Chains send
-  to subscribers with `send().await` (back-pressure), so a drainer that stops
-  freezes every actor feeding it once the channel is full. It used to look up
-  the `handle-actor-event` export, under the instance lock, before draining. An
-  actor's init (root's autostart, say) held that lock, and after 1024 events
-  the subjects, and the init through them, blocked for good. Now the deliverer,
-  the half that calls into wasm, looks it up at its first delivery. Its queue
-  is bounded (`DELIVERY_QUEUE_CAP`, 256, then counted drops reported as
-  `monitor-dropped:N`). Test: `tests::drains_subjects_while_its_actor_instance_is_held`
-  (theater-handler-lifecycle).
-- **Still open:** any subscriber that stops reading can stall the actor it
-  subscribes to, since the chain applies back-pressure. Making delivery
-  non-blocking needs a gap signal (a monitor must not silently miss a death),
-  so it is its own change.
 ## 9. What an actor's stop gives back to the process (06b8bc6502ea)
 
 Measured 2026-12-12 on theater-repl v0.1.87 (a private daemon) and on branch
@@ -493,3 +460,66 @@ tests `module_cache_drops_unheld_modules_on_a_miss` and
   build, cache bounded at one module) rose to ~240 MB and then held there;
   calling `malloc_trim(0)` after each compile held it at ~160 MB. It is
   bounded, not a leak.
+
+## 10. Handler setup before init, and lifecycle draining (edb7ad4d)
+
+Found 2026-12-11 on server2's one-CPU boot (two child inits hung forever) and
+reproduced on a one-core daemon (`taskset`), theater 82a4106.
+
+- **A handler's `init` runs before its actor's init.** The runtime calls each
+  handler's `setup()` while starting the actor (`ActorRuntime::start_handlers`,
+  `crates/theater/src/actor/runtime.rs`), so `Handler::init`, the synchronous
+  part, has run before the actor is Running. Only the future `setup()` returns
+  (`run()`) is spawned. Before, the whole `setup()` was spawned, and on a single
+  worker its first poll could come after the actor's init had already called
+  the handler. The timer's `set-interval` then found no actor handle, and a Wisp
+  package's start reported "no timer". Test:
+  `actor::runtime::tests::handler_init_runs_before_start_handlers_returns`.
+- **An actor holds its instance's write lock for a whole call**, init included
+  (the operation loop's `CallFunctionPack`). So a handler's task must never
+  wait on the instance before doing work that someone else waits on.
+- **The lifecycle handler drains at once.** Its drainer reads its chain-event
+  channel (1024 slots), which carries its own actor's events and, through
+  `SubscribeToActor`, those of every actor it links or monitors. Chains send
+  to subscribers with `send().await` (back-pressure), so a drainer that stops
+  freezes every actor feeding it once the channel is full. It used to look up
+  the `handle-actor-event` export, under the instance lock, before draining. An
+  actor's init (root's autostart, say) held that lock, and after 1024 events
+  the subjects, and the init through them, blocked for good. Now the deliverer,
+  the half that calls into wasm, looks it up at its first delivery. Its queue
+  is bounded (`DELIVERY_QUEUE_CAP`, 256, then counted drops reported as
+  `monitor-dropped:N`). Test: `tests::drains_subjects_while_its_actor_instance_is_held`
+  (theater-handler-lifecycle).
+- **Back-pressure stays, by decision.** A subscriber that stops reading still
+  stalls the actor it subscribes to: the chain sends with `send().await`. A
+  non-blocking delivery with gap signals (theater #289) was closed by colin on
+  2026-12-12: an actor is tightly coupled to its subscriptions, which must
+  accept and receive its events, so be careful what subscribes to what. It may
+  be revisited later (ticket 7b82e9a7, branch `chain-never-blocks`).
+
+## 11. `theater spawn`'s own subscription, and a root that spawns in its init (0350)
+
+`theater spawn` subscribes to every actor's chain (`add_global_subscription`,
+a channel of 256) to print and save events. Before theater #292 it read that
+channel only in its main loop, after the root actor's spawn returned, and the
+spawn returns after the root's `actor.init`
+(crates/theater-cli/src/commands/spawn.rs, `response_rx.await`). Chains send
+to subscribers with back-pressure (§10), so a root that spawns its children in
+its init (host's root autostart) froze the whole process once 256 events from
+those children were waiting unread. Each child blocked recording its next
+event, its init couldn't return, so the root's couldn't, and the CLI never
+reached its loop.
+
+Seen on server2's boot with a seventh child (host #37, run 49056305216,
+2026-12-13). gdb showed every thread parked (an async deadlock, not a spin),
+and every actor's 1 s timer ticks stopped when field-node's init began. More
+memory, a second core and either start order stalled the same way. Six
+children stayed under 256.
+
+Since #292 a task drains the subscription from the start into a queue of
+65536 (`FORWARD_CAP`) that the loop reads. Past that, events are dropped and
+counted ("N chain events not printed or saved"); terminations go on their own
+queue and are never dropped, because the CLI exits on the root's. Verified on
+host #38 (theater 94f1b6b): root listening in 9 s. The general rule: anything
+that holds a subscription must read it while the actors it watches run,
+including while it waits on one of them.
