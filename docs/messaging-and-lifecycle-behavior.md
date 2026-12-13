@@ -496,3 +496,30 @@ reproduced on a one-core daemon (`taskset`), theater 82a4106.
   2026-12-12: an actor is tightly coupled to its subscriptions, which must
   accept and receive its events, so be careful what subscribes to what. It may
   be revisited later (ticket 7b82e9a7, branch `chain-never-blocks`).
+
+## 11. `theater spawn`'s own subscription, and a root that spawns in its init (0350)
+
+`theater spawn` subscribes to every actor's chain (`add_global_subscription`,
+a channel of 256) to print and save events. Before theater #292 it read that
+channel only in its main loop, after the root actor's spawn returned, and the
+spawn returns after the root's `actor.init`
+(crates/theater-cli/src/commands/spawn.rs, `response_rx.await`). Chains send
+to subscribers with back-pressure (§10), so a root that spawns its children in
+its init (host's root autostart) froze the whole process once 256 events from
+those children were waiting unread. Each child blocked recording its next
+event, its init couldn't return, so the root's couldn't, and the CLI never
+reached its loop.
+
+Seen on server2's boot with a seventh child (host #37, run 49056305216,
+2026-12-13). gdb showed every thread parked (an async deadlock, not a spin),
+and every actor's 1 s timer ticks stopped when field-node's init began. More
+memory, a second core and either start order stalled the same way. Six
+children stayed under 256.
+
+Since #292 a task drains the subscription from the start into a queue of
+65536 (`FORWARD_CAP`) that the loop reads. Past that, events are dropped and
+counted ("N chain events not printed or saved"); terminations go on their own
+queue and are never dropped, because the CLI exits on the root's. Verified on
+host #38 (theater 94f1b6b): root listening in 9 s. The general rule: anything
+that holds a subscription must read it while the actors it watches run,
+including while it waits on one of them.
