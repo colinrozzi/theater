@@ -229,8 +229,22 @@ async fn run(args: &SpawnArgs, ctx: &CommandContext, call_init: bool) -> Result<
     .map_err(|e| CliError::server_error(format!("Failed to create runtime: {}", e)))?;
 
     // Set up global event subscription (receives events from ALL actors)
-    let (global_events_tx, mut global_events_rx) = mpsc::channel(256);
+    let (global_events_tx, mut chain_events_rx) = mpsc::channel(256);
     runtime.add_global_subscription(global_events_tx);
+    // Drained from the start, into a queue the main loop reads once the root
+    // actor's init has returned. Every actor's chain sends to this subscriber
+    // with back-pressure, so leaving it unread while that init runs (a root
+    // that spawns children in its init) froze every actor once 256 events
+    // were waiting, the init among them, and the CLI never got to read it
+    // (edb7ad4d follow-up, host #37: server2's boot with a seventh child).
+    let (forward_tx, mut global_events_rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(event) = chain_events_rx.recv().await {
+            if forward_tx.send(event).is_err() {
+                break;
+            }
+        }
+    });
 
     // Spawn the runtime event loop in a background task
     let runtime_handle = tokio::spawn(async move {
