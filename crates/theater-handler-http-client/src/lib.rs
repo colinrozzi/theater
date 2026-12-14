@@ -34,6 +34,9 @@
 //! A response body is read only up to the grant's `max_response_bytes` (or
 //! 10 MiB): a longer one fails the request as soon as it passes the cap, so
 //! the host never buffers more than that for an actor.
+//!
+//! A request, redirects and body included, must finish within the grant's
+//! `timeout` (ms, or 60 s), so a server that trickles bytes cannot hold it open.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -99,6 +102,9 @@ const DEFAULT_MAX_REDIRECTS: usize = 10;
 /// `max_response_bytes`.
 const DEFAULT_MAX_RESPONSE_BYTES: u64 = 10 * 1024 * 1024;
 
+/// How long one request may take, in ms, when the grant sets no `timeout`.
+const DEFAULT_TIMEOUT_MS: u64 = 60_000;
+
 /// The most response-body bytes a request may read under this grant.
 fn response_cap(permissions: &Option<HttpClientPermissions>) -> u64 {
     permissions
@@ -107,10 +113,19 @@ fn response_cap(permissions: &Option<HttpClientPermissions>) -> u64 {
         .unwrap_or(DEFAULT_MAX_RESPONSE_BYTES)
 }
 
+/// How long one request may take under this grant, in ms.
+fn request_timeout(permissions: &Option<HttpClientPermissions>) -> u64 {
+    permissions
+        .as_ref()
+        .and_then(|p| p.timeout)
+        .unwrap_or(DEFAULT_TIMEOUT_MS)
+}
+
 /// A rustls client whose redirects are checked hop by hop: each target must be
-/// http(s), not a downgrade from https, and on a host `check_host` admits.
-/// `reqwest::Client` is cheap to clone — it wraps an internal `Arc` over the
-/// connection pool.
+/// http(s), not a downgrade from https, and on a host `check_host` admits; and
+/// whose requests end at the grant's timeout. Built once per actor's handler
+/// (in `register_host_functions`), so its connection pool is shared by that
+/// actor's requests.
 fn build_client(
     allowed_hosts: Arc<Vec<String>>,
     permissions: Arc<Option<HttpClientPermissions>>,
@@ -120,6 +135,7 @@ fn build_client(
         .as_ref()
         .and_then(|p| p.max_redirects)
         .unwrap_or(DEFAULT_MAX_REDIRECTS);
+    let timeout = std::time::Duration::from_millis(request_timeout(&permissions));
     let policy = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() > max_redirects {
             return attempt.error(format!(
@@ -147,12 +163,14 @@ fn build_client(
     reqwest::Client::builder()
         .use_rustls_tls()
         .redirect(policy)
+        .timeout(timeout)
         .build()
         .unwrap_or_else(|e| {
             // Never fall back to a client with reqwest's default redirect policy.
             error!("http-client: failed to build rustls client: {e}; redirects disabled");
             reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
+                .timeout(timeout)
                 .build()
                 .expect("a client with no redirects")
         })
@@ -826,6 +844,49 @@ mod tests {
                 e
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_stalled_body_times_out() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Promises 100 bytes, sends 10, then holds the connection open.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n0123456789")
+                .await;
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            drop(sock);
+        });
+        let grant = Some(HttpClientPermissions {
+            timeout: Some(200),
+            ..open_grant().unwrap()
+        });
+        let client = build_client(Arc::new(vec!["127.0.0.1".to_string()]), Arc::new(grant));
+        let parts = HttpRequestParts {
+            method: "GET".to_string(),
+            url: format!("http://127.0.0.1:{}/", port),
+            headers: Vec::new(),
+            body: None,
+        };
+        let started = std::time::Instant::now();
+        let e = refused(do_request(&client, parts, DEFAULT_MAX_RESPONSE_BYTES).await);
+        assert!(e.contains("timed out"), "{}", e);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn timeout_comes_from_the_grant() {
+        assert_eq!(request_timeout(&open_grant()), DEFAULT_TIMEOUT_MS);
+        let grant = Some(HttpClientPermissions {
+            timeout: Some(1500),
+            ..open_grant().unwrap()
+        });
+        assert_eq!(request_timeout(&grant), 1500);
     }
 
     #[test]
