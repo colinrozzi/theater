@@ -30,6 +30,10 @@
 //! Redirects are followed only to hosts both lists admit, never from https
 //! down to http, and at most `max_redirects` times (the grant's, or 10). A
 //! redirect that breaks a rule fails the request; nothing is sent to its target.
+//!
+//! A response body is read only up to the grant's `max_response_bytes` (or
+//! 10 MiB): a longer one fails the request as soon as it passes the cap, so
+//! the host never buffers more than that for an actor.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -82,6 +86,7 @@ impl HttpClientHandler {
                 allowed_hosts: None,
                 max_redirects: None,
                 timeout: None,
+                max_response_bytes: None,
             }),
         }
     }
@@ -89,6 +94,18 @@ impl HttpClientHandler {
 
 /// Redirects followed when the grant sets no `max_redirects` (reqwest's own default).
 const DEFAULT_MAX_REDIRECTS: usize = 10;
+
+/// Response-body bytes one request may read when the grant sets no
+/// `max_response_bytes`.
+const DEFAULT_MAX_RESPONSE_BYTES: u64 = 10 * 1024 * 1024;
+
+/// The most response-body bytes a request may read under this grant.
+fn response_cap(permissions: &Option<HttpClientPermissions>) -> u64 {
+    permissions
+        .as_ref()
+        .and_then(|p| p.max_response_bytes)
+        .unwrap_or(DEFAULT_MAX_RESPONSE_BYTES)
+}
 
 /// A rustls client whose redirects are checked hop by hop: each target must be
 /// http(s), not a downgrade from https, and on a host `check_host` admits.
@@ -273,6 +290,7 @@ impl Handler for HttpClientHandler {
         let allowed_hosts = Arc::new(self.config.allowed_hosts.clone());
         let permissions = Arc::new(self.permissions.clone());
         let client = build_client(allowed_hosts.clone(), permissions.clone());
+        let max_body = response_cap(&permissions);
 
         // request(req: http-request) -> result<http-response, string>
         imports.define(
@@ -296,7 +314,7 @@ impl Handler for HttpClientHandler {
                         .map_err(Value::String)?;
 
                     debug!("http-client: {} {}", parts.method, parts.url);
-                    do_request(&client, parts).await
+                    do_request(&client, parts, max_body).await
                 }
             }),
         );
@@ -451,7 +469,11 @@ fn error_chain(e: &dyn std::error::Error) -> String {
     out
 }
 
-async fn do_request(client: &reqwest::Client, parts: HttpRequestParts) -> Result<Value, Value> {
+async fn do_request(
+    client: &reqwest::Client,
+    parts: HttpRequestParts,
+    max_body: u64,
+) -> Result<Value, Value> {
     let method = reqwest::Method::from_bytes(parts.method.as_bytes()).map_err(|e| {
         Value::String(format!(
             "http-client: invalid method '{}': {}",
@@ -480,7 +502,7 @@ async fn do_request(client: &reqwest::Client, parts: HttpRequestParts) -> Result
         req = req.body(body);
     }
 
-    let resp = req
+    let mut resp = req
         .send()
         .await
         .map_err(|e| Value::String(format!("http-client: request failed: {}", error_chain(&e))))?;
@@ -502,10 +524,29 @@ async fn do_request(client: &reqwest::Client, parts: HttpRequestParts) -> Result
         })
         .collect();
 
-    let body_bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| Value::String(format!("http-client: reading response body failed: {}", e)))?;
+    // Read chunk by chunk, so a body past the cap is dropped before it is
+    // all in memory.
+    let too_big = || {
+        Value::String(format!(
+            "http-client: response body larger than max_response_bytes ({})",
+            max_body
+        ))
+    };
+    if resp.content_length().is_some_and(|n| n > max_body) {
+        return Err(too_big());
+    }
+    let mut body_bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        Value::String(format!(
+            "http-client: reading response body failed: {}",
+            error_chain(&e)
+        ))
+    })? {
+        if (body_bytes.len() + chunk.len()) as u64 > max_body {
+            return Err(too_big());
+        }
+        body_bytes.extend_from_slice(&chunk);
+    }
 
     let body_list = Value::List {
         elem_type: ValueType::U8,
@@ -574,6 +615,7 @@ mod tests {
             allowed_hosts: Some(vec!["a.example".to_string()]),
             max_redirects: None,
             timeout: None,
+            max_response_bytes: None,
         });
         h.set_permissions(Some(&grant));
         assert!(check_request(&hosts, &h.permissions, "get", "a.example").is_ok());
@@ -633,7 +675,7 @@ mod tests {
             headers: Vec::new(),
             body: None,
         };
-        do_request(&client, parts).await
+        do_request(&client, parts, DEFAULT_MAX_RESPONSE_BYTES).await
     }
 
     fn open_grant() -> Option<HttpClientPermissions> {
@@ -642,6 +684,7 @@ mod tests {
             allowed_hosts: None,
             max_redirects: None,
             timeout: None,
+            max_response_bytes: None,
         })
     }
 
@@ -715,6 +758,84 @@ mod tests {
         assert!(e.contains("more than 2 redirects"), "{}", e);
         let e = refused(get(&["127.0.0.1"], open_grant(), port).await);
         assert!(e.contains("more than 10 redirects"), "{}", e);
+    }
+
+    /// A server whose every answer is a `len`-byte body, with a
+    /// Content-Length or (`chunked`) without one.
+    async fn body_server(len: usize, chunked: bool) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = vec![b'x'; len];
+                let resp = if chunked {
+                    let mut r = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+                    for c in body.chunks(1000) {
+                        r.extend_from_slice(format!("{:x}\r\n", c.len()).as_bytes());
+                        r.extend_from_slice(c);
+                        r.extend_from_slice(b"\r\n");
+                    }
+                    r.extend_from_slice(b"0\r\n\r\n");
+                    r
+                } else {
+                    let mut r = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        len
+                    )
+                    .into_bytes();
+                    r.extend_from_slice(&body);
+                    r
+                };
+                let _ = sock.write_all(&resp).await;
+            }
+        });
+        port
+    }
+
+    async fn get_body(port: u16, max_body: u64) -> Result<Value, Value> {
+        let client = build_client(
+            Arc::new(vec!["127.0.0.1".to_string()]),
+            Arc::new(open_grant()),
+        );
+        let parts = HttpRequestParts {
+            method: "GET".to_string(),
+            url: format!("http://127.0.0.1:{}/", port),
+            headers: Vec::new(),
+            body: None,
+        };
+        do_request(&client, parts, max_body).await
+    }
+
+    #[tokio::test]
+    async fn response_body_is_capped() {
+        for chunked in [false, true] {
+            let port = body_server(5000, chunked).await;
+            // At the cap: read whole.
+            let v = get_body(port, 5000).await.unwrap();
+            assert_eq!(status(&v), 200);
+            // One byte under: refused, whether or not the length was sent ahead.
+            let e = refused(get_body(port, 4999).await);
+            assert!(
+                e.contains("response body larger than max_response_bytes (4999)"),
+                "chunked {}: {}",
+                chunked,
+                e
+            );
+        }
+    }
+
+    #[test]
+    fn response_cap_comes_from_the_grant() {
+        assert_eq!(response_cap(&open_grant()), DEFAULT_MAX_RESPONSE_BYTES);
+        let grant = Some(HttpClientPermissions {
+            max_response_bytes: Some(1024),
+            ..open_grant().unwrap()
+        });
+        assert_eq!(response_cap(&grant), 1024);
     }
 
     #[test]

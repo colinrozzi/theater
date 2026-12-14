@@ -191,6 +191,10 @@ pub struct HttpClientPermissions {
     pub allowed_hosts: Option<Vec<String>>,   // subset
     pub max_redirects: Option<usize>,         // ≤
     pub timeout: Option<u64>,                 // ≤ (milliseconds)
+    /// The most response-body bytes one request may read; unset takes the
+    /// handler's default.
+    #[serde(default)]
+    pub max_response_bytes: Option<u64>, // ≤
 }
 
 impl PartialOrd for HttpClientPermissions {
@@ -205,6 +209,9 @@ impl PartialOrd for HttpClientPermissions {
             return None;
         }
         if !option_within(&self.timeout, &other.timeout, le_num) {
+            return None;
+        }
+        if !option_within(&self.max_response_bytes, &other.max_response_bytes, le_num) {
             return None;
         }
         Some(if self == other {
@@ -475,10 +482,11 @@ impl HandlerPermission {
                 write_paths: None,
             }),
             http_client: Some(HttpClientPermissions {
-                allowed_methods: None, // None means all methods allowed
-                allowed_hosts: None,   // None means all hosts allowed
-                max_redirects: None,   // None means unlimited
-                timeout: None,         // None means no timeout restriction
+                allowed_methods: None,    // None means all methods allowed
+                allowed_hosts: None,      // None means all hosts allowed
+                max_redirects: None,      // None means unlimited
+                timeout: None,            // None means no timeout restriction
+                max_response_bytes: None, // None means the handler's default
             }),
             http_framework: Some(HttpFrameworkPermissions {
                 allowed_routes: None,
@@ -627,6 +635,10 @@ impl RestrictWith<HttpClientPermissions> for HttpClientPermissions {
                 (Some(parent), None) => Some(parent),
                 (None, _) => None,
             },
+            max_response_bytes: match (self.max_response_bytes, restriction.max_response_bytes) {
+                (Some(parent), Some(restrict)) => Some(parent.min(restrict)),
+                (parent, restrict) => parent.or(restrict),
+            },
         }
     }
 }
@@ -738,6 +750,7 @@ mod tests {
             allowed_hosts: hosts.map(|v| v.into_iter().map(String::from).collect()),
             max_redirects: redirects,
             timeout: None,
+            max_response_bytes: None,
         };
         // an unrestricted parent admits a restricted child, never the reverse
         assert!(http(None, None) >= http(Some(vec!["a.example"]), Some(3)));
@@ -747,6 +760,18 @@ mod tests {
             http(Some(vec!["a.example", "b.example"]), Some(5))
                 >= http(Some(vec!["a.example"]), Some(3))
         );
+        // max_response_bytes: a child may lower it, never raise or unset it;
+        // restricting an unset one gives the restriction.
+        let body = |n: Option<u64>| HttpClientPermissions {
+            max_response_bytes: n,
+            ..http(None, None)
+        };
+        assert!(body(Some(10)) >= body(Some(5)));
+        assert!(!(body(Some(5)) >= body(Some(10))));
+        assert!(!(body(Some(5)) >= body(None)));
+        assert_eq!(body(None).restrict_with(&body(Some(5))), body(Some(5)));
+        assert_eq!(body(Some(3)).restrict_with(&body(Some(5))), body(Some(3)));
+        assert_eq!(body(Some(3)).restrict_with(&body(None)), body(Some(3)));
         // a capability that is absent is still narrower than one that is present
         let mut with = HandlerPermission::root();
         let mut without = HandlerPermission::root();
