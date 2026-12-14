@@ -26,6 +26,10 @@
 //! `allowed_methods`, when set, must also admit the request. Without the
 //! capability every request is refused. A spawned actor's `allowed_hosts` must
 //! be a subset of its spawner's (`check_child_config`).
+//!
+//! Redirects are followed only to hosts both lists admit, never from https
+//! down to http, and at most `max_redirects` times (the grant's, or 10). A
+//! redirect that breaks a rule fails the request; nothing is sent to its target.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -67,20 +71,10 @@ pub struct HttpClientHandler {
     /// The actor's granted capability. Unrestricted until the runtime sets the
     /// actor's grant; `None` refuses every request.
     permissions: Option<HttpClientPermissions>,
-    /// Shared reqwest client (rustls). `reqwest::Client` is cheap to clone —
-    /// it wraps an internal `Arc` over the connection pool.
-    client: reqwest::Client,
 }
 
 impl HttpClientHandler {
     pub fn new(config: HttpClientHandlerConfig) -> Self {
-        let client = reqwest::Client::builder()
-            .use_rustls_tls()
-            .build()
-            .unwrap_or_else(|e| {
-                error!("http-client: failed to build rustls client: {e}; using default client");
-                reqwest::Client::new()
-            });
         Self {
             config,
             permissions: Some(HttpClientPermissions {
@@ -89,9 +83,62 @@ impl HttpClientHandler {
                 max_redirects: None,
                 timeout: None,
             }),
-            client,
         }
     }
+}
+
+/// Redirects followed when the grant sets no `max_redirects` (reqwest's own default).
+const DEFAULT_MAX_REDIRECTS: usize = 10;
+
+/// A rustls client whose redirects are checked hop by hop: each target must be
+/// http(s), not a downgrade from https, and on a host `check_host` admits.
+/// `reqwest::Client` is cheap to clone — it wraps an internal `Arc` over the
+/// connection pool.
+fn build_client(
+    allowed_hosts: Arc<Vec<String>>,
+    permissions: Arc<Option<HttpClientPermissions>>,
+) -> reqwest::Client {
+    let max_redirects = permissions
+        .as_ref()
+        .as_ref()
+        .and_then(|p| p.max_redirects)
+        .unwrap_or(DEFAULT_MAX_REDIRECTS);
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() > max_redirects {
+            return attempt.error(format!(
+                "http-client: more than {} redirects",
+                max_redirects
+            ));
+        }
+        let url = attempt.url();
+        let from_https = attempt.previous().last().map(|u| u.scheme()) == Some("https");
+        let refusal = match (url.scheme(), url.host_str()) {
+            ("http", _) if from_https => Some(format!(
+                "http-client: redirect from https to http ('{}') refused",
+                url
+            )),
+            ("http" | "https", Some(host)) => check_host(&allowed_hosts, &permissions, host)
+                .err()
+                .map(|e| format!("{} (redirect to '{}')", e, url)),
+            _ => Some(format!("http-client: redirect to '{}' refused", url)),
+        };
+        match refusal {
+            Some(e) => attempt.error(e),
+            None => attempt.follow(),
+        }
+    });
+    reqwest::Client::builder()
+        .use_rustls_tls()
+        .redirect(policy)
+        .build()
+        .unwrap_or_else(|e| {
+            // Never fall back to a client with reqwest's default redirect policy.
+            error!("http-client: failed to build rustls client: {e}; redirects disabled");
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("a client with no redirects")
+        })
 }
 
 /// The request's host must be in the config's allowlist and, when the grant
@@ -107,6 +154,28 @@ fn check_request(
     }
     PermissionChecker::check_http_operation(permissions, &method.to_uppercase(), host)
         .map_err(|e| format!("http-client: {}", e))
+}
+
+/// A redirect target's host must pass the same lists. Its method is not
+/// checked: a redirect keeps the request's method or turns it into GET.
+fn check_host(
+    allowed_hosts: &[String],
+    permissions: &Option<HttpClientPermissions>,
+    host: &str,
+) -> Result<(), String> {
+    if !allowed_hosts.iter().any(|h| h == host) {
+        return Err(format!("http-client: host '{}' not in allowed_hosts", host));
+    }
+    let Some(perms) = permissions else {
+        return Err("http-client: no http-client capability".to_string());
+    };
+    match &perms.allowed_hosts {
+        Some(granted) if !granted.iter().any(|h| h == host) => Err(format!(
+            "http-client: host '{}' not in the granted allowed_hosts {:?}",
+            host, granted
+        )),
+        _ => Ok(()),
+    }
 }
 
 impl Handler for HttpClientHandler {
@@ -201,9 +270,9 @@ impl Handler for HttpClientHandler {
             return Ok(());
         }
 
-        let client = self.client.clone();
         let allowed_hosts = Arc::new(self.config.allowed_hosts.clone());
         let permissions = Arc::new(self.permissions.clone());
+        let client = build_client(allowed_hosts.clone(), permissions.clone());
 
         // request(req: http-request) -> result<http-response, string>
         imports.define(
@@ -369,6 +438,19 @@ fn bytes_from_list(v: &Value) -> Option<Vec<u8>> {
 // The request itself (parts -> Value)
 // ============================================================================
 
+/// An error and its sources, so a refused redirect says why
+/// (reqwest's own message is only "error following redirect").
+fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut out = e.to_string();
+    let mut source = e.source();
+    while let Some(s) = source {
+        out.push_str(": ");
+        out.push_str(&s.to_string());
+        source = s.source();
+    }
+    out
+}
+
 async fn do_request(client: &reqwest::Client, parts: HttpRequestParts) -> Result<Value, Value> {
     let method = reqwest::Method::from_bytes(parts.method.as_bytes()).map_err(|e| {
         Value::String(format!(
@@ -401,7 +483,7 @@ async fn do_request(client: &reqwest::Client, parts: HttpRequestParts) -> Result
     let resp = req
         .send()
         .await
-        .map_err(|e| Value::String(format!("http-client: request failed: {}", e)))?;
+        .map_err(|e| Value::String(format!("http-client: request failed: {}", error_chain(&e))))?;
 
     let status = resp.status().as_u16();
 
@@ -505,5 +587,140 @@ mod tests {
         assert!(check_request(&hosts, &h.permissions, "GET", "a.example").is_err());
         h.set_permissions(None);
         assert!(check_request(&hosts, &h.permissions, "GET", "a.example").is_err());
+    }
+
+    /// A one-shot-per-connection HTTP server on 127.0.0.1: `/go` answers 302
+    /// to `location` (with `{port}` replaced), anything else 200 "landed".
+    /// Returns the port and a count of requests that reached `/landed`.
+    async fn redirect_server(location: &'static str) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let landed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = landed.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let resp = if req.starts_with("GET /go ") {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        location.replace("{port}", &port.to_string())
+                    )
+                } else {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nlanded"
+                        .to_string()
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        (port, landed)
+    }
+
+    async fn get(
+        hosts: &[&str],
+        grant: Option<HttpClientPermissions>,
+        port: u16,
+    ) -> Result<Value, Value> {
+        let allowed = Arc::new(hosts.iter().map(|h| h.to_string()).collect::<Vec<_>>());
+        let client = build_client(allowed, Arc::new(grant));
+        let parts = HttpRequestParts {
+            method: "GET".to_string(),
+            url: format!("http://127.0.0.1:{}/go", port),
+            headers: Vec::new(),
+            body: None,
+        };
+        do_request(&client, parts).await
+    }
+
+    fn open_grant() -> Option<HttpClientPermissions> {
+        Some(HttpClientPermissions {
+            allowed_methods: None,
+            allowed_hosts: None,
+            max_redirects: None,
+            timeout: None,
+        })
+    }
+
+    fn status(v: &Value) -> u16 {
+        match v {
+            Value::Record { fields, .. } => match fields.iter().find(|(k, _)| k == "status") {
+                Some((_, Value::U16(s))) => *s,
+                other => panic!("no status: {:?}", other),
+            },
+            other => panic!("not a record: {:?}", other),
+        }
+    }
+
+    fn refused(r: Result<Value, Value>) -> String {
+        match r {
+            Err(Value::String(e)) => e,
+            other => panic!("expected a refusal, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn redirect_to_allowed_host_is_followed() {
+        let (port, landed) = redirect_server("http://127.0.0.1:{port}/landed").await;
+        let v = get(&["127.0.0.1"], open_grant(), port).await.unwrap();
+        assert_eq!(status(&v), 200);
+        assert_eq!(landed.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn redirect_to_unlisted_host_fails() {
+        // localhost is the same server, but not on the list: never reached.
+        let (port, landed) = redirect_server("http://localhost:{port}/landed").await;
+        let e = refused(get(&["127.0.0.1"], open_grant(), port).await);
+        assert!(e.contains("host 'localhost' not in allowed_hosts"), "{}", e);
+        assert_eq!(landed.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // On the config's list but not the grant's: refused too.
+        let grant = Some(HttpClientPermissions {
+            allowed_hosts: Some(vec!["127.0.0.1".to_string()]),
+            ..open_grant().unwrap()
+        });
+        let e = refused(get(&["127.0.0.1", "localhost"], grant, port).await);
+        assert!(e.contains("not in the granted allowed_hosts"), "{}", e);
+        assert_eq!(landed.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Both lists admit it: followed.
+        let v = get(&["127.0.0.1", "localhost"], open_grant(), port)
+            .await
+            .unwrap();
+        assert_eq!(status(&v), 200);
+        assert_eq!(landed.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn redirect_to_other_scheme_is_not_followed() {
+        // reqwest hands a non-http(s) Location back as the 302 itself.
+        let (port, _) = redirect_server("file:///etc/passwd").await;
+        let v = get(&["127.0.0.1"], open_grant(), port).await.unwrap();
+        assert_eq!(status(&v), 302);
+    }
+
+    #[tokio::test]
+    async fn max_redirects_is_kept() {
+        // /go redirects to itself forever.
+        let (port, _) = redirect_server("http://127.0.0.1:{port}/go").await;
+        let grant = Some(HttpClientPermissions {
+            max_redirects: Some(2),
+            ..open_grant().unwrap()
+        });
+        let e = refused(get(&["127.0.0.1"], grant, port).await);
+        assert!(e.contains("more than 2 redirects"), "{}", e);
+        let e = refused(get(&["127.0.0.1"], open_grant(), port).await);
+        assert!(e.contains("more than 10 redirects"), "{}", e);
+    }
+
+    #[test]
+    fn redirect_host_needs_a_capability() {
+        let hosts = vec!["a.example".to_string()];
+        assert!(check_host(&hosts, &open_grant(), "a.example").is_ok());
+        assert!(check_host(&hosts, &None, "a.example").is_err());
     }
 }

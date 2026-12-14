@@ -385,7 +385,10 @@ Paths are under `crates/`; "rt" is `theater/src/theater_runtime.rs`.
   changes a running actor's set.
 - **What is checked at call time:** filesystem, http-client (the grant's
   `allowed_hosts`/`allowed_methods` on top of the config's allowlist,
-  `theater-handler-http-client/src/lib.rs:99`), process (grant's
+  `theater-handler-http-client/src/lib.rs:146`; every redirect hop's host
+  against both lists too, no https-to-http hop, at most the grant's
+  `max_redirects` or 10, `build_client` at lib.rs:97; before 0355 redirects
+  were followed to any host, 2026-12-13), process (grant's
   `allowed_programs`/`max_processes`, `theater-handler-process/src/lib.rs:180`)
   and runtime; udp and tcp check their config's lists, and rpc and
   message-server their `callers`/`senders` rule. store, tcp, rpc and
