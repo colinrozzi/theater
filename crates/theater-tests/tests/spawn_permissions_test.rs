@@ -370,6 +370,7 @@ async fn policy_restriction_narrows_what_children_may_ask_for() {
         allowed_hosts: Some(vec!["a.example".into()]),
         max_redirects: None,
         timeout: None,
+        max_response_bytes: None,
     });
     let child = spawn(&tx, narrowed, Some(parent))
         .await

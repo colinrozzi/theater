@@ -26,6 +26,17 @@
 //! `allowed_methods`, when set, must also admit the request. Without the
 //! capability every request is refused. A spawned actor's `allowed_hosts` must
 //! be a subset of its spawner's (`check_child_config`).
+//!
+//! Redirects are followed only to hosts both lists admit, never from https
+//! down to http, and at most `max_redirects` times (the grant's, or 10). A
+//! redirect that breaks a rule fails the request; nothing is sent to its target.
+//!
+//! A response body is read only up to the grant's `max_response_bytes` (or
+//! 10 MiB): a longer one fails the request as soon as it passes the cap, so
+//! the host never buffers more than that for an actor.
+//!
+//! A request, redirects and body included, must finish within the grant's
+//! `timeout` (ms, or 60 s), so a server that trickles bytes cannot hold it open.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -67,20 +78,10 @@ pub struct HttpClientHandler {
     /// The actor's granted capability. Unrestricted until the runtime sets the
     /// actor's grant; `None` refuses every request.
     permissions: Option<HttpClientPermissions>,
-    /// Shared reqwest client (rustls). `reqwest::Client` is cheap to clone —
-    /// it wraps an internal `Arc` over the connection pool.
-    client: reqwest::Client,
 }
 
 impl HttpClientHandler {
     pub fn new(config: HttpClientHandlerConfig) -> Self {
-        let client = reqwest::Client::builder()
-            .use_rustls_tls()
-            .build()
-            .unwrap_or_else(|e| {
-                error!("http-client: failed to build rustls client: {e}; using default client");
-                reqwest::Client::new()
-            });
         Self {
             config,
             permissions: Some(HttpClientPermissions {
@@ -88,10 +89,91 @@ impl HttpClientHandler {
                 allowed_hosts: None,
                 max_redirects: None,
                 timeout: None,
+                max_response_bytes: None,
             }),
-            client,
         }
     }
+}
+
+/// Redirects followed when the grant sets no `max_redirects` (reqwest's own default).
+const DEFAULT_MAX_REDIRECTS: usize = 10;
+
+/// Response-body bytes one request may read when the grant sets no
+/// `max_response_bytes`.
+const DEFAULT_MAX_RESPONSE_BYTES: u64 = 10 * 1024 * 1024;
+
+/// How long one request may take, in ms, when the grant sets no `timeout`.
+const DEFAULT_TIMEOUT_MS: u64 = 60_000;
+
+/// The most response-body bytes a request may read under this grant.
+fn response_cap(permissions: &Option<HttpClientPermissions>) -> u64 {
+    permissions
+        .as_ref()
+        .and_then(|p| p.max_response_bytes)
+        .unwrap_or(DEFAULT_MAX_RESPONSE_BYTES)
+}
+
+/// How long one request may take under this grant, in ms.
+fn request_timeout(permissions: &Option<HttpClientPermissions>) -> u64 {
+    permissions
+        .as_ref()
+        .and_then(|p| p.timeout)
+        .unwrap_or(DEFAULT_TIMEOUT_MS)
+}
+
+/// A rustls client whose redirects are checked hop by hop: each target must be
+/// http(s), not a downgrade from https, and on a host `check_host` admits; and
+/// whose requests end at the grant's timeout. Built once per actor's handler
+/// (in `register_host_functions`), so its connection pool is shared by that
+/// actor's requests.
+fn build_client(
+    allowed_hosts: Arc<Vec<String>>,
+    permissions: Arc<Option<HttpClientPermissions>>,
+) -> reqwest::Client {
+    let max_redirects = permissions
+        .as_ref()
+        .as_ref()
+        .and_then(|p| p.max_redirects)
+        .unwrap_or(DEFAULT_MAX_REDIRECTS);
+    let timeout = std::time::Duration::from_millis(request_timeout(&permissions));
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() > max_redirects {
+            return attempt.error(format!(
+                "http-client: more than {} redirects",
+                max_redirects
+            ));
+        }
+        let url = attempt.url();
+        let from_https = attempt.previous().last().map(|u| u.scheme()) == Some("https");
+        let refusal = match (url.scheme(), url.host_str()) {
+            ("http", _) if from_https => Some(format!(
+                "http-client: redirect from https to http ('{}') refused",
+                url
+            )),
+            ("http" | "https", Some(host)) => check_host(&allowed_hosts, &permissions, host)
+                .err()
+                .map(|e| format!("{} (redirect to '{}')", e, url)),
+            _ => Some(format!("http-client: redirect to '{}' refused", url)),
+        };
+        match refusal {
+            Some(e) => attempt.error(e),
+            None => attempt.follow(),
+        }
+    });
+    reqwest::Client::builder()
+        .use_rustls_tls()
+        .redirect(policy)
+        .timeout(timeout)
+        .build()
+        .unwrap_or_else(|e| {
+            // Never fall back to a client with reqwest's default redirect policy.
+            error!("http-client: failed to build rustls client: {e}; redirects disabled");
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(timeout)
+                .build()
+                .expect("a client with no redirects")
+        })
 }
 
 /// The request's host must be in the config's allowlist and, when the grant
@@ -107,6 +189,28 @@ fn check_request(
     }
     PermissionChecker::check_http_operation(permissions, &method.to_uppercase(), host)
         .map_err(|e| format!("http-client: {}", e))
+}
+
+/// A redirect target's host must pass the same lists. Its method is not
+/// checked: a redirect keeps the request's method or turns it into GET.
+fn check_host(
+    allowed_hosts: &[String],
+    permissions: &Option<HttpClientPermissions>,
+    host: &str,
+) -> Result<(), String> {
+    if !allowed_hosts.iter().any(|h| h == host) {
+        return Err(format!("http-client: host '{}' not in allowed_hosts", host));
+    }
+    let Some(perms) = permissions else {
+        return Err("http-client: no http-client capability".to_string());
+    };
+    match &perms.allowed_hosts {
+        Some(granted) if !granted.iter().any(|h| h == host) => Err(format!(
+            "http-client: host '{}' not in the granted allowed_hosts {:?}",
+            host, granted
+        )),
+        _ => Ok(()),
+    }
 }
 
 impl Handler for HttpClientHandler {
@@ -201,9 +305,10 @@ impl Handler for HttpClientHandler {
             return Ok(());
         }
 
-        let client = self.client.clone();
         let allowed_hosts = Arc::new(self.config.allowed_hosts.clone());
         let permissions = Arc::new(self.permissions.clone());
+        let client = build_client(allowed_hosts.clone(), permissions.clone());
+        let max_body = response_cap(&permissions);
 
         // request(req: http-request) -> result<http-response, string>
         imports.define(
@@ -227,7 +332,7 @@ impl Handler for HttpClientHandler {
                         .map_err(Value::String)?;
 
                     debug!("http-client: {} {}", parts.method, parts.url);
-                    do_request(&client, parts).await
+                    do_request(&client, parts, max_body).await
                 }
             }),
         );
@@ -369,7 +474,24 @@ fn bytes_from_list(v: &Value) -> Option<Vec<u8>> {
 // The request itself (parts -> Value)
 // ============================================================================
 
-async fn do_request(client: &reqwest::Client, parts: HttpRequestParts) -> Result<Value, Value> {
+/// An error and its sources, so a refused redirect says why
+/// (reqwest's own message is only "error following redirect").
+fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut out = e.to_string();
+    let mut source = e.source();
+    while let Some(s) = source {
+        out.push_str(": ");
+        out.push_str(&s.to_string());
+        source = s.source();
+    }
+    out
+}
+
+async fn do_request(
+    client: &reqwest::Client,
+    parts: HttpRequestParts,
+    max_body: u64,
+) -> Result<Value, Value> {
     let method = reqwest::Method::from_bytes(parts.method.as_bytes()).map_err(|e| {
         Value::String(format!(
             "http-client: invalid method '{}': {}",
@@ -398,10 +520,10 @@ async fn do_request(client: &reqwest::Client, parts: HttpRequestParts) -> Result
         req = req.body(body);
     }
 
-    let resp = req
+    let mut resp = req
         .send()
         .await
-        .map_err(|e| Value::String(format!("http-client: request failed: {}", e)))?;
+        .map_err(|e| Value::String(format!("http-client: request failed: {}", error_chain(&e))))?;
 
     let status = resp.status().as_u16();
 
@@ -420,10 +542,29 @@ async fn do_request(client: &reqwest::Client, parts: HttpRequestParts) -> Result
         })
         .collect();
 
-    let body_bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| Value::String(format!("http-client: reading response body failed: {}", e)))?;
+    // Read chunk by chunk, so a body past the cap is dropped before it is
+    // all in memory.
+    let too_big = || {
+        Value::String(format!(
+            "http-client: response body larger than max_response_bytes ({})",
+            max_body
+        ))
+    };
+    if resp.content_length().is_some_and(|n| n > max_body) {
+        return Err(too_big());
+    }
+    let mut body_bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        Value::String(format!(
+            "http-client: reading response body failed: {}",
+            error_chain(&e)
+        ))
+    })? {
+        if (body_bytes.len() + chunk.len()) as u64 > max_body {
+            return Err(too_big());
+        }
+        body_bytes.extend_from_slice(&chunk);
+    }
 
     let body_list = Value::List {
         elem_type: ValueType::U8,
@@ -492,6 +633,7 @@ mod tests {
             allowed_hosts: Some(vec!["a.example".to_string()]),
             max_redirects: None,
             timeout: None,
+            max_response_bytes: None,
         });
         h.set_permissions(Some(&grant));
         assert!(check_request(&hosts, &h.permissions, "get", "a.example").is_ok());
@@ -505,5 +647,262 @@ mod tests {
         assert!(check_request(&hosts, &h.permissions, "GET", "a.example").is_err());
         h.set_permissions(None);
         assert!(check_request(&hosts, &h.permissions, "GET", "a.example").is_err());
+    }
+
+    /// A one-shot-per-connection HTTP server on 127.0.0.1: `/go` answers 302
+    /// to `location` (with `{port}` replaced), anything else 200 "landed".
+    /// Returns the port and a count of requests that reached `/landed`.
+    async fn redirect_server(location: &'static str) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let landed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = landed.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let resp = if req.starts_with("GET /go ") {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        location.replace("{port}", &port.to_string())
+                    )
+                } else {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nlanded"
+                        .to_string()
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        (port, landed)
+    }
+
+    async fn get(
+        hosts: &[&str],
+        grant: Option<HttpClientPermissions>,
+        port: u16,
+    ) -> Result<Value, Value> {
+        let allowed = Arc::new(hosts.iter().map(|h| h.to_string()).collect::<Vec<_>>());
+        let client = build_client(allowed, Arc::new(grant));
+        let parts = HttpRequestParts {
+            method: "GET".to_string(),
+            url: format!("http://127.0.0.1:{}/go", port),
+            headers: Vec::new(),
+            body: None,
+        };
+        do_request(&client, parts, DEFAULT_MAX_RESPONSE_BYTES).await
+    }
+
+    fn open_grant() -> Option<HttpClientPermissions> {
+        Some(HttpClientPermissions {
+            allowed_methods: None,
+            allowed_hosts: None,
+            max_redirects: None,
+            timeout: None,
+            max_response_bytes: None,
+        })
+    }
+
+    fn status(v: &Value) -> u16 {
+        match v {
+            Value::Record { fields, .. } => match fields.iter().find(|(k, _)| k == "status") {
+                Some((_, Value::U16(s))) => *s,
+                other => panic!("no status: {:?}", other),
+            },
+            other => panic!("not a record: {:?}", other),
+        }
+    }
+
+    fn refused(r: Result<Value, Value>) -> String {
+        match r {
+            Err(Value::String(e)) => e,
+            other => panic!("expected a refusal, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn redirect_to_allowed_host_is_followed() {
+        let (port, landed) = redirect_server("http://127.0.0.1:{port}/landed").await;
+        let v = get(&["127.0.0.1"], open_grant(), port).await.unwrap();
+        assert_eq!(status(&v), 200);
+        assert_eq!(landed.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn redirect_to_unlisted_host_fails() {
+        // localhost is the same server, but not on the list: never reached.
+        let (port, landed) = redirect_server("http://localhost:{port}/landed").await;
+        let e = refused(get(&["127.0.0.1"], open_grant(), port).await);
+        assert!(e.contains("host 'localhost' not in allowed_hosts"), "{}", e);
+        assert_eq!(landed.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // On the config's list but not the grant's: refused too.
+        let grant = Some(HttpClientPermissions {
+            allowed_hosts: Some(vec!["127.0.0.1".to_string()]),
+            ..open_grant().unwrap()
+        });
+        let e = refused(get(&["127.0.0.1", "localhost"], grant, port).await);
+        assert!(e.contains("not in the granted allowed_hosts"), "{}", e);
+        assert_eq!(landed.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Both lists admit it: followed.
+        let v = get(&["127.0.0.1", "localhost"], open_grant(), port)
+            .await
+            .unwrap();
+        assert_eq!(status(&v), 200);
+        assert_eq!(landed.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn redirect_to_other_scheme_is_not_followed() {
+        // reqwest hands a non-http(s) Location back as the 302 itself.
+        let (port, _) = redirect_server("file:///etc/passwd").await;
+        let v = get(&["127.0.0.1"], open_grant(), port).await.unwrap();
+        assert_eq!(status(&v), 302);
+    }
+
+    #[tokio::test]
+    async fn max_redirects_is_kept() {
+        // /go redirects to itself forever.
+        let (port, _) = redirect_server("http://127.0.0.1:{port}/go").await;
+        let grant = Some(HttpClientPermissions {
+            max_redirects: Some(2),
+            ..open_grant().unwrap()
+        });
+        let e = refused(get(&["127.0.0.1"], grant, port).await);
+        assert!(e.contains("more than 2 redirects"), "{}", e);
+        let e = refused(get(&["127.0.0.1"], open_grant(), port).await);
+        assert!(e.contains("more than 10 redirects"), "{}", e);
+    }
+
+    /// A server whose every answer is a `len`-byte body, with a
+    /// Content-Length or (`chunked`) without one.
+    async fn body_server(len: usize, chunked: bool) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = vec![b'x'; len];
+                let resp = if chunked {
+                    let mut r = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+                    for c in body.chunks(1000) {
+                        r.extend_from_slice(format!("{:x}\r\n", c.len()).as_bytes());
+                        r.extend_from_slice(c);
+                        r.extend_from_slice(b"\r\n");
+                    }
+                    r.extend_from_slice(b"0\r\n\r\n");
+                    r
+                } else {
+                    let mut r = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        len
+                    )
+                    .into_bytes();
+                    r.extend_from_slice(&body);
+                    r
+                };
+                let _ = sock.write_all(&resp).await;
+            }
+        });
+        port
+    }
+
+    async fn get_body(port: u16, max_body: u64) -> Result<Value, Value> {
+        let client = build_client(
+            Arc::new(vec!["127.0.0.1".to_string()]),
+            Arc::new(open_grant()),
+        );
+        let parts = HttpRequestParts {
+            method: "GET".to_string(),
+            url: format!("http://127.0.0.1:{}/", port),
+            headers: Vec::new(),
+            body: None,
+        };
+        do_request(&client, parts, max_body).await
+    }
+
+    #[tokio::test]
+    async fn response_body_is_capped() {
+        for chunked in [false, true] {
+            let port = body_server(5000, chunked).await;
+            // At the cap: read whole.
+            let v = get_body(port, 5000).await.unwrap();
+            assert_eq!(status(&v), 200);
+            // One byte under: refused, whether or not the length was sent ahead.
+            let e = refused(get_body(port, 4999).await);
+            assert!(
+                e.contains("response body larger than max_response_bytes (4999)"),
+                "chunked {}: {}",
+                chunked,
+                e
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stalled_body_times_out() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Promises 100 bytes, sends 10, then holds the connection open.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n0123456789")
+                .await;
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            drop(sock);
+        });
+        let grant = Some(HttpClientPermissions {
+            timeout: Some(200),
+            ..open_grant().unwrap()
+        });
+        let client = build_client(Arc::new(vec!["127.0.0.1".to_string()]), Arc::new(grant));
+        let parts = HttpRequestParts {
+            method: "GET".to_string(),
+            url: format!("http://127.0.0.1:{}/", port),
+            headers: Vec::new(),
+            body: None,
+        };
+        let started = std::time::Instant::now();
+        let e = refused(do_request(&client, parts, DEFAULT_MAX_RESPONSE_BYTES).await);
+        assert!(e.contains("timed out"), "{}", e);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn timeout_comes_from_the_grant() {
+        assert_eq!(request_timeout(&open_grant()), DEFAULT_TIMEOUT_MS);
+        let grant = Some(HttpClientPermissions {
+            timeout: Some(1500),
+            ..open_grant().unwrap()
+        });
+        assert_eq!(request_timeout(&grant), 1500);
+    }
+
+    #[test]
+    fn response_cap_comes_from_the_grant() {
+        assert_eq!(response_cap(&open_grant()), DEFAULT_MAX_RESPONSE_BYTES);
+        let grant = Some(HttpClientPermissions {
+            max_response_bytes: Some(1024),
+            ..open_grant().unwrap()
+        });
+        assert_eq!(response_cap(&grant), 1024);
+    }
+
+    #[test]
+    fn redirect_host_needs_a_capability() {
+        let hosts = vec!["a.example".to_string()];
+        assert!(check_host(&hosts, &open_grant(), "a.example").is_ok());
+        assert!(check_host(&hosts, &None, "a.example").is_err());
     }
 }

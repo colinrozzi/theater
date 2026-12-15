@@ -160,6 +160,7 @@ fn test_http_permission_checking() {
         allowed_hosts: Some(vec!["api.example.com".to_string()]),
         max_redirects: Some(10),
         timeout: Some(30000),
+        max_response_bytes: None,
     });
 
     // Should allow GET request to allowed host
