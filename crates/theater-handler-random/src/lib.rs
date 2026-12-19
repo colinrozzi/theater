@@ -21,9 +21,11 @@ use tracing::{info, warn};
 
 use theater::actor::handle::ActorHandle;
 use theater::config::actor_manifest::HandlerConfig;
+use theater::config::permissions::{HandlerPermission, RandomPermissions};
 use theater::handler::{Handler, HandlerContext, SharedActorInstance};
 use theater::pack_bridge::{
-    pact_result_host_fn, parse_pact, plain_host_fn, InterfaceImpl, TypeHash, Value,
+    define_refused, host_fn, pact_result_host_fn, parse_pact, plain_host_fn, HostError,
+    InterfaceImpl, TypeHash, Value,
 };
 use theater::shutdown::ShutdownReceiver;
 
@@ -61,11 +63,21 @@ fn random_interface() -> InterfaceImpl {
 #[derive(Clone)]
 pub struct RandomHandler {
     config: RandomHandlerConfig,
+    /// The actor's granted capability. Unrestricted until the runtime sets the
+    /// actor's grant; `None` refuses every call.
+    permissions: Option<RandomPermissions>,
 }
 
 impl RandomHandler {
     pub fn new(config: RandomHandlerConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            permissions: Some(RandomPermissions {
+                max_bytes: usize::MAX,
+                max_int: u64::MAX,
+                allow_crypto_secure: true,
+            }),
+        }
     }
 
     pub fn interfaces(&self) -> Vec<InterfaceImpl> {
@@ -145,7 +157,14 @@ impl Handler for RandomHandler {
             }),
             None => self.config.clone(),
         };
-        Box::new(RandomHandler { config: cfg })
+        Box::new(RandomHandler {
+            config: cfg,
+            permissions: self.permissions.clone(),
+        })
+    }
+
+    fn set_permissions(&mut self, permissions: Option<&HandlerPermission>) {
+        self.permissions = permissions.and_then(|p| p.random.clone());
     }
 
     fn name(&self) -> &str {
@@ -202,9 +221,32 @@ impl Handler for RandomHandler {
             return Ok(());
         }
 
+        // Every source here is cryptographically secure, so a grant without
+        // `allow_crypto_secure` admits none of them.
+        let perms = match self.permissions {
+            Some(ref p) if p.allow_crypto_secure => p.clone(),
+            Some(_) => {
+                define_refused(
+                    imports,
+                    &random_interface(),
+                    "permission denied: random capability not granted (allow_crypto_secure is false)",
+                );
+                return Ok(());
+            }
+            None => {
+                define_refused(
+                    imports,
+                    &random_interface(),
+                    "permission denied: random capability not granted (permission_policy.random)",
+                );
+                return Ok(());
+            }
+        };
+
         // ---- random-bytes ----
         {
             let max_bytes = self.config.max_bytes;
+            let granted_bytes = perms.max_bytes;
             imports.define(
                 "theater:simple/random",
                 "random-bytes",
@@ -215,6 +257,11 @@ impl Handler for RandomHandler {
                             "random-bytes: len {len} exceeds max_bytes {max_bytes}"
                         )));
                     }
+                    if len as usize > granted_bytes {
+                        return Err(Value::String(format!(
+                            "permission denied: random-bytes len {len} exceeds the granted max_bytes {granted_bytes}"
+                        )));
+                    }
                     let mut buf = vec![0u8; len as usize];
                     fill_secure(&mut buf)?;
                     Ok::<Value, Value>(bytes_value(buf))
@@ -223,11 +270,26 @@ impl Handler for RandomHandler {
         }
 
         // ---- random-u64 ----
-        imports.define(
-            "theater:simple/random",
-            "random-u64",
-            plain_host_fn(move |_input: Value| async move { Value::U64(secure_u64()) }),
-        );
+        // Any u64 may come back, so a grant with a lower max_int refuses it
+        // (it returns no result to carry the refusal, so the call fails).
+        let max_int = perms.max_int;
+        if max_int == u64::MAX {
+            imports.define(
+                "theater:simple/random",
+                "random-u64",
+                plain_host_fn(move |_input: Value| async move { Value::U64(secure_u64()) }),
+            );
+        } else {
+            imports.define(
+                "theater:simple/random",
+                "random-u64",
+                host_fn(move |_input: Value| async move {
+                    Err(HostError(format!(
+                        "permission denied: random-u64 exceeds the granted max_int {max_int} (use random-range)"
+                    )))
+                }),
+            );
+        }
 
         // ---- random-range ----
         imports.define(
@@ -238,6 +300,12 @@ impl Handler for RandomHandler {
                 if min >= max {
                     return Err(Value::String(format!(
                         "random-range: min ({min}) must be < max ({max})"
+                    )));
+                }
+                // max is exclusive: the largest value it can give is max - 1
+                if max - 1 > max_int {
+                    return Err(Value::String(format!(
+                        "permission denied: random-range max ({max}) exceeds the granted max_int {max_int}"
                     )));
                 }
                 Ok::<Value, Value>(Value::U64(uniform_in(min, max)))

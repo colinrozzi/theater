@@ -393,8 +393,52 @@ Paths are under `crates/`; "rt" is `theater/src/theater_runtime.rs`.
   before it is all buffered, `response_cap` and `do_request`; the whole request ended at the grant's `timeout` or 60 s, `request_timeout`), process (grant's
   `allowed_programs`/`max_processes`, `theater-handler-process/src/lib.rs:180`)
   and runtime; udp and tcp check their config's lists, and rpc and
-  message-server their `callers`/`senders` rule. store, tcp, rpc and
-  message-server check no grant yet.
+  message-server their `callers`/`senders` rule. tcp and rpc check no grant
+  (they have no policy).
+- **Every policy with a handler is enforced** (ticket 0353, 2026-12-19,
+  test `a_disallowed_policy_refuses_its_handler` in `theater-stage/src/lib.rs`).
+  Before 0353 only file_system, http_client, process and runtime were: a
+  disallow on store, random, timing or message_server was accepted and did
+  nothing. Now those four handlers take their slice in `set_permissions`, and
+  with none every function of their interface is defined to refuse
+  (`define_refused`, `theater/src/pack_bridge.rs`): a function returning
+  `result<_, string>` answers `err("permission denied: <type> capability not
+  granted (permission_policy.<policy>)")`, any other (random's `random-u64`
+  and `uuid`, timer's `now`, message-server's `list-outstanding-requests`)
+  fails at the host with that text, which the guest sees as a failed call.
+  The handler stays in the actor's set (0352's `deny = true` removes one).
+  A message-server without the grant can't `register`, so it never joins the
+  router and can neither send nor receive. Restricts: random holds
+  `random-bytes` to `max_bytes`, `random-range`'s largest value (max - 1) to
+  `max_int`, refuses `random-u64` unless `max_int` is `u64::MAX`, and refuses
+  everything when `allow_crypto_secure` is false (every source it has is
+  cryptographically secure); timer holds `set-interval`'s interval to
+  `min_sleep_duration..=max_sleep_duration`. store and message_server grants
+  have no fields. A refused http-client request now says "capability not
+  granted" too, before the config's host list is checked.
+- **environment and http_framework have no handler** (0353). Nothing they
+  grant is reachable, so `inherit` and `disallow` are the same, and a
+  `restrict` (which would limit nothing) is refused at spawn, for a
+  host-started actor too (`HandlerPermissionPolicy::check_enforced`,
+  `theater/src/config/inheritance.rs`, called first in
+  `create_handler_registry_for_manifest`). Test
+  `a_restrict_no_handler_enforces_is_refused` (`theater-tests/tests/actor_grants_test.rs`).
+- **Reading an actor's grants** (0353). `TheaterCommand::GetActorGrants`
+  answers `ActorGrants { handlers, permissions }` from the runtime's record:
+  the types of the handlers the actor runs with, in registry order (a replay
+  handler first when it replays), and its effective `HandlerPermission`, the
+  set its handlers were given. `None` for an actor that isn't running. Actors
+  read it through the runtime interface's `get-actor-grants(id)` (inspect, or
+  `children` for its own), as JSON: `{"handlers": [...], "permissions":
+  {"store": null, "random": {"max_bytes": 8, ...}, ...}}`, every one of the
+  ten policies named, `null` where not granted. Adding the function doesn't
+  change what an actor built against the older interface verifies: imports
+  are checked by the subset hash of the functions it imports
+  (`actor/runtime.rs:432`). Test `grants_are_the_running_handlers_and_the_narrowed_permissions`.
+- **An actor started with no manifest and no spawner** now gets its handlers
+  through `clone_with_configs` with the set it is recorded with (root under
+  the default policy), as every other actor does; before 0353 its handlers
+  were the host's templates as registered, whatever grant those carried.
 - **Restricting a list that is unrestricted** (`None`) gives the restriction
   (`intersect_options` in `theater/src/config/permissions.rs`). Before
   0069 it gave `None` (unrestricted), so a policy that limited hosts did nothing.

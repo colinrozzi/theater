@@ -214,4 +214,241 @@ mod tests {
             "{refused:?}"
         );
     }
+
+    /// The answer `function` of handler `name` gives an actor with
+    /// `permissions` (and `configs`), built the way the runtime builds an
+    /// actor's handlers (`clone_with_configs`), as debug text.
+    async fn call_as(
+        permissions: &theater::config::permissions::HandlerPermission,
+        configs: &[HandlerConfig],
+        name: &str,
+        function: &str,
+        input: Value,
+    ) -> String {
+        // No runtime behind it: a runtime call answers runtime-unavailable.
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(rx);
+        let actor = standard_handlers(tx.clone(), &Default::default())
+            .clone_with_configs(configs, Some(permissions));
+        let mut handlers = actor.get_handlers();
+        let handler = handlers.iter_mut().find(|h| h.name() == name).unwrap();
+        let mut ctx = HandlerContext::new();
+        ctx.actor_id = Some(theater::id::TheaterId::generate());
+        ctx.theater_tx = Some(tx);
+        let mut imports = HostImports::new();
+        handler
+            .register_host_functions(&mut imports, &mut ctx)
+            .unwrap();
+        let import = imports
+            .imports()
+            .iter()
+            .find(|i| i.function == function)
+            .unwrap_or_else(|| panic!("{name} has no {function}"));
+        format!("{:?}", (import.func)(input).await)
+    }
+
+    /// 0353: every permission policy with a handler is enforced. With it
+    /// disallowed, the handler is still there but answers "capability not
+    /// granted"; with root's grant the same call is not refused for that.
+    #[tokio::test]
+    async fn a_disallowed_policy_refuses_its_handler() {
+        use theater::config::inheritance::{HandlerInheritance, HandlerPermissionPolicy};
+        use theater::config::permissions::HandlerPermission;
+
+        let s = |v: &str| Value::String(v.into());
+        let record = |fields: Vec<(&str, Value)>| Value::Record {
+            type_name: String::new(),
+            fields: fields
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+        };
+        // Granted, the calls fail for other reasons and touch nothing: the
+        // store is in a temp dir, the host doesn't resolve, the program doesn't exist.
+        let dir = tempfile::tempdir().unwrap();
+        let configs = [
+            HandlerConfig::new(
+                "http-client",
+                HttpClientHandlerConfig {
+                    allowed_hosts: vec!["a.invalid".into()],
+                },
+            ),
+            HandlerConfig::new(
+                "store",
+                StoreHandlerConfig {
+                    base_path: Some(dir.path().to_path_buf()),
+                    store_id: None,
+                },
+            ),
+        ];
+        type Disallow = fn(&mut HandlerPermissionPolicy);
+        let cases: Vec<(&str, Disallow, &str, &str, Value)> = vec![
+            (
+                "store",
+                |p| p.store = HandlerInheritance::Disallow,
+                "store",
+                "get",
+                Value::Tuple(vec![s("id"), s("ref")]),
+            ),
+            (
+                "random",
+                |p| p.random = HandlerInheritance::Disallow,
+                "random",
+                "random-bytes",
+                Value::U32(4),
+            ),
+            (
+                "random",
+                |p| p.random = HandlerInheritance::Disallow,
+                "random",
+                "random-u64",
+                Value::Tuple(vec![]),
+            ),
+            (
+                "random",
+                |p| p.random = HandlerInheritance::Disallow,
+                "random",
+                "uuid",
+                Value::Tuple(vec![]),
+            ),
+            (
+                "timing",
+                |p| p.timing = HandlerInheritance::Disallow,
+                "timer",
+                "set-interval",
+                Value::Tuple(vec![s("t"), Value::U64(10)]),
+            ),
+            (
+                "timing",
+                |p| p.timing = HandlerInheritance::Disallow,
+                "timer",
+                "now",
+                Value::Tuple(vec![]),
+            ),
+            (
+                "message_server",
+                |p| p.message_server = HandlerInheritance::Disallow,
+                "message-server",
+                "register",
+                Value::Tuple(vec![]),
+            ),
+            (
+                "message_server",
+                |p| p.message_server = HandlerInheritance::Disallow,
+                "message-server",
+                "send",
+                Value::Tuple(vec![s("x"), Value::Bytes(vec![1])]),
+            ),
+            (
+                "file_system",
+                |p| p.file_system = HandlerInheritance::Disallow,
+                "filesystem",
+                "read-file",
+                s("x"),
+            ),
+            (
+                "http_client",
+                |p| p.http_client = HandlerInheritance::Disallow,
+                "http-client",
+                "request",
+                record(vec![("method", s("GET")), ("url", s("http://a.invalid/"))]),
+            ),
+            (
+                "process",
+                |p| p.process = HandlerInheritance::Disallow,
+                "process",
+                "spawn",
+                record(vec![("program", s("theater-0353-no-such-program"))]),
+            ),
+            (
+                "runtime",
+                |p| p.runtime = HandlerInheritance::Disallow,
+                "runtime",
+                "list-actors",
+                Value::Tuple(vec![]),
+            ),
+        ];
+        for (policy, disallow, handler, function, input) in cases {
+            let mut p = HandlerPermissionPolicy::default();
+            disallow(&mut p);
+            let denied = HandlerPermission::calculate_effective(&HandlerPermission::root(), &p);
+            let got = call_as(&denied, &configs, handler, function, input.clone()).await;
+            assert!(
+                got.contains("capability not granted"),
+                "{policy} disallowed, {handler}.{function}: {got}"
+            );
+            let got = call_as(
+                &HandlerPermission::root(),
+                &configs,
+                handler,
+                function,
+                input,
+            )
+            .await;
+            assert!(
+                !got.contains("capability not granted"),
+                "{policy} granted, {handler}.{function}: {got}"
+            );
+        }
+    }
+
+    /// 0353: a restrict on random or timing narrows what the calls may ask for.
+    #[tokio::test]
+    async fn a_restricted_random_or_timing_grant_is_held_to() {
+        use theater::config::permissions::{
+            HandlerPermission, RandomPermissions, TimingPermissions,
+        };
+
+        let narrow = HandlerPermission {
+            random: Some(RandomPermissions {
+                max_bytes: 8,
+                max_int: 100,
+                allow_crypto_secure: true,
+            }),
+            timing: Some(TimingPermissions {
+                max_sleep_duration: 1000,
+                min_sleep_duration: 50,
+            }),
+            ..HandlerPermission::root()
+        };
+        let range = |min, max| Value::Tuple(vec![Value::U64(min), Value::U64(max)]);
+        let interval = |ms| Value::Tuple(vec![Value::String("t".into()), Value::U64(ms)]);
+        let call = |h, f, v| call_as(&narrow, &[], h, f, v);
+        assert!(call("random", "random-bytes", Value::U32(8))
+            .await
+            .contains("Ok("));
+        assert!(call("random", "random-bytes", Value::U32(9))
+            .await
+            .contains("granted max_bytes 8"));
+        assert!(call("random", "random-range", range(0, 101))
+            .await
+            .contains("Ok("));
+        assert!(call("random", "random-range", range(0, 102))
+            .await
+            .contains("granted max_int 100"));
+        assert!(call("random", "random-u64", Value::Tuple(vec![]))
+            .await
+            .contains("granted max_int 100"));
+        for ms in [49, 1001] {
+            let got = call("timer", "set-interval", interval(ms)).await;
+            assert!(
+                got.contains("outside the granted 50..=1000 ms"),
+                "{ms}: {got}"
+            );
+        }
+        // in bounds it gets past the grant (and stops at the missing actor handle)
+        let got = call("timer", "set-interval", interval(50)).await;
+        assert!(got.contains("Actor handle not available"), "{got}");
+
+        let no_secure = HandlerPermission {
+            random: Some(RandomPermissions {
+                max_bytes: 8,
+                max_int: 100,
+                allow_crypto_secure: false,
+            }),
+            ..HandlerPermission::root()
+        };
+        let got = call_as(&no_secure, &[], "random", "random-bytes", Value::U32(1)).await;
+        assert!(got.contains("capability not granted"), "{got}");
+    }
 }

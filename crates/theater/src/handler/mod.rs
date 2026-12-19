@@ -147,6 +147,11 @@ impl HandlerRegistry {
         self.replay_chain.is_some()
     }
 
+    /// The handlers' types, in order.
+    pub fn names(&self) -> Vec<String> {
+        self.handlers.iter().map(|h| h.name().to_string()).collect()
+    }
+
     pub fn register<H: Handler>(&mut self, handler: H) {
         self.handlers.push(Box::new(handler));
     }

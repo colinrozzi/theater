@@ -83,6 +83,12 @@ interface runtime {
         get-actor-state: func(id: actor-id) -> result<option<list<u8>>, runtime-error>
         get-actor-manifest: func(id: actor-id) -> result<string, runtime-error>
 
+        // What the actor runs with, fixed at spawn: JSON
+        // {"handlers": [type, ...], "permissions": {policy: grant or null, ...}},
+        // its handler types and its effective permissions (its spawner's set
+        // narrowed by its manifest's policy). Inspect, or children for its own.
+        get-actor-grants: func(id: actor-id) -> result<string, runtime-error>
+
         // Lifecycle control of one actor. Mutate.
         stop-actor: func(id: actor-id) -> result<_, runtime-error>
         kill-actor: func(id: actor-id) -> result<_, runtime-error>

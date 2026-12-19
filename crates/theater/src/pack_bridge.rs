@@ -167,6 +167,32 @@ where
     })
 }
 
+/// Define every function of `iface` to refuse with `reason`, for an actor not
+/// granted the capability behind it. A function returning `result<_, string>`
+/// answers `err(reason)`; any other (a bare `u64`, a structured error) can't
+/// carry it as a value, so the call fails at the host with `reason`.
+pub fn define_refused(imports: &mut HostImports, iface: &InterfaceImpl, reason: &str) {
+    for func in iface.signatures() {
+        let reason = reason.to_string();
+        let string_err = matches!(
+            func.results.as_slice(),
+            [Type::Result { err, .. }] if **err == Type::String
+        );
+        let host_fn = if string_err {
+            pact_result_host_fn(move |_input: Value| {
+                let reason = reason.clone();
+                async move { Err(Value::String(reason)) }
+            })
+        } else {
+            packr_core::host_fn(move |_input: Value| {
+                let reason = reason.clone();
+                async move { Err(HostError(reason)) }
+            })
+        };
+        imports.define(iface.name(), &func.name, host_fn);
+    }
+}
+
 /// Shared wasm engine with an engine-scoped compile cache.
 ///
 /// Wraps one [`WasmtimeEngine`] (one `wasmtime::Engine`) plus a map from content
