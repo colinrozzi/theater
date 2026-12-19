@@ -290,11 +290,17 @@ Paths are under `crates/`; "rt" is `theater/src/theater_runtime.rs`.
   the only way to keep podman, loop or terminal from a child (they have no
   `permission_policy` entry and nothing to narrow). An actor whose package
   imports a denied handler's interface is refused at spawn with
-  `No handler provides interface '...'`; it never runs. `check_deny_blocks`
-  (same file, called at the start of `create_handler_registry_for_manifest`)
-  refuses `deny = false`, a deny block with other settings, and a deny
-  block beside another block of its type. Denying a type the spawner
-  doesn't have is accepted. Tests: `a_deny_block_leaves_the_handler_out_*`
+  `No handler provides interface '...'`; it never runs.
+  `HandlerRegistry::check_deny_blocks` (same file, called on the host's
+  registry at the start of `create_handler_registry_for_manifest`) refuses
+  `deny = false`, a deny block with other settings, a deny block beside
+  another block of its type, and a type the host has no handler for
+  (`no handler type 'podmen'`), so a misspelt deny can't fail open.
+  Denying a type the host has but the spawner doesn't is accepted.
+  Which to use: a `permission_policy` disallow keeps the handler and
+  refuses each call (`capability not granted`; for every policy once
+  ticket 0353 lands); a deny block removes the handler. For podman, loop and
+  terminal, which have no policy, a deny block is the only way. Tests: `a_deny_block_leaves_the_handler_out_*`
   and `a_denied_handler_is_gone_*` in
   `theater-tests/tests/spawn_permissions_test.rs`.
 - **tcp address allowlists** (ticket 0075 follow-up, 2026-11-07).

@@ -242,6 +242,32 @@ impl HandlerRegistry {
         Ok(self.clone_with_configs(configs, permissions))
     }
 
+    /// Check a manifest's deny blocks (`deny = true`, ticket 0352) against
+    /// `self`, the host's handlers: each is `deny = true` and nothing else, is
+    /// the only block for its type, and names a type the host has. A deny for a
+    /// type the spawner lacks is accepted (there is nothing to leave out), but
+    /// an unknown name is refused, so a misspelt deny can't fail open.
+    pub fn check_deny_blocks(&self, configs: &[HandlerConfig]) -> Result<(), String> {
+        for config in configs {
+            let name = config.type_name();
+            config
+                .check_deny()
+                .map_err(|e| format!("[[handler]] '{name}': {e}"))?;
+            if !config.denied() {
+                continue;
+            }
+            if !self.handlers.iter().any(|h| h.name() == name) {
+                return Err(format!("[[handler]] '{name}': no handler type '{name}'"));
+            }
+            if configs.iter().filter(|c| c.type_name() == name).count() > 1 {
+                return Err(format!(
+                    "[[handler]] '{name}': a deny block must be the only block for its type"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Check a host path a child's config names against this registry's
     /// (the spawner's) `handler`, which must be present and admit it.
     pub fn check_child_path(
@@ -258,25 +284,6 @@ impl HandlerRegistry {
             })?
             .check_child_path(key, path)
     }
-}
-
-/// Check a manifest's deny blocks (`deny = true`, ticket 0352): each is
-/// `deny = true` and nothing else, and is the only block for its type. A deny
-/// for a type the spawner doesn't have is accepted: there is nothing to leave
-/// out.
-pub fn check_deny_blocks(configs: &[HandlerConfig]) -> Result<(), String> {
-    for config in configs {
-        let name = config.type_name();
-        config
-            .check_deny()
-            .map_err(|e| format!("[[handler]] '{name}': {e}"))?;
-        if config.denied() && configs.iter().filter(|c| c.type_name() == name).count() > 1 {
-            return Err(format!(
-                "[[handler]] '{name}': a deny block must be the only block for its type"
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// Trait describing the lifecycle hooks every handler must implement.

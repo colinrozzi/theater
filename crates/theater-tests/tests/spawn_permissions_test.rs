@@ -619,13 +619,30 @@ async fn a_denied_handler_is_gone_and_an_import_of_it_is_refused() {
         .expect("host-started parent");
 
     // state-test doesn't import process: denying it changes nothing it needs.
-    spawn(
+    let child = spawn(
         &tx,
         manifest("no-process", vec![deny("process")]),
         Some(parent),
     )
     .await
     .expect("a child may be denied a handler it doesn't use");
+    // Its child may deny it again: the host has the type, the spawner doesn't.
+    spawn(
+        &tx,
+        manifest("g-no-process", vec![deny("process")]),
+        Some(child),
+    )
+    .await
+    .expect("denying a type the spawner lacks is accepted");
+
+    // A misspelt deny must not fail open.
+    let err = spawn(&tx, manifest("typo", vec![deny("proces")]), Some(parent))
+        .await
+        .expect_err("a deny for an unknown type is refused");
+    assert!(
+        err.to_string().contains("no handler type 'proces'"),
+        "{err}"
+    );
 
     // It imports theater:simple/self: denied, no handler provides it.
     let mut no_self = manifest("no-self", vec![]);

@@ -1306,7 +1306,8 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
         // Control caps (runtime) default-deny, so an actor gets them only by
         // declaring an explicit restrict grant, and never beyond its parent's.
         let effective = manifest.calculate_effective_permissions(parent_permissions);
-        crate::handler::check_deny_blocks(&manifest.handlers)
+        self.handler_registry
+            .check_deny_blocks(&manifest.handlers)
             .map_err(|e| anyhow::anyhow!("invalid manifest: {}", e))?;
         let mut registry = match spawner {
             None => templates.clone_with_configs(&manifest.handlers, Some(&effective)),
