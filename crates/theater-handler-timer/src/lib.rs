@@ -17,6 +17,7 @@ use tracing::{debug, info};
 
 use theater::actor::handle::ActorHandle;
 use theater::config::actor_manifest::HandlerConfig;
+use theater::config::permissions::{HandlerPermission, TimingPermissions};
 use theater::handler::{Handler, HandlerContext, SharedActorInstance};
 use theater::shutdown::ShutdownReceiver;
 
@@ -31,7 +32,7 @@ pub struct TimerHandlerConfig {
 }
 
 use theater::pack_bridge::{
-    pact_result_host_fn, parse_pact, plain_host_fn, InterfaceImpl, TypeHash, Value,
+    define_refused, pact_result_host_fn, parse_pact, plain_host_fn, InterfaceImpl, TypeHash, Value,
 };
 
 // ============================================================================
@@ -78,6 +79,9 @@ impl TimerState {
 pub struct TimerHandler {
     config: TimerHandlerConfig,
     state: Option<TimerState>,
+    /// The actor's granted capability. Unrestricted until the runtime sets the
+    /// actor's grant; `None` refuses every call.
+    permissions: Option<TimingPermissions>,
 }
 
 impl TimerHandler {
@@ -85,6 +89,10 @@ impl TimerHandler {
         Self {
             config,
             state: None,
+            permissions: Some(TimingPermissions {
+                max_sleep_duration: u64::MAX,
+                min_sleep_duration: 0,
+            }),
         }
     }
 }
@@ -98,7 +106,13 @@ impl Handler for TimerHandler {
             }),
             None => self.config.clone(),
         };
-        Box::new(TimerHandler::new(timer_config))
+        let mut instance = TimerHandler::new(timer_config);
+        instance.permissions = self.permissions.clone();
+        Box::new(instance)
+    }
+
+    fn set_permissions(&mut self, permissions: Option<&HandlerPermission>) {
+        self.permissions = permissions.and_then(|p| p.timing.clone());
     }
 
     fn name(&self) -> &str {
@@ -177,6 +191,16 @@ impl Handler for TimerHandler {
             return Ok(());
         }
 
+        let Some(perms) = self.permissions.clone() else {
+            define_refused(
+                imports,
+                &timer_interface(),
+                "permission denied: timer capability not granted (permission_policy.timing)",
+            );
+            ctx.mark_satisfied("theater:simple/timer");
+            return Ok(());
+        };
+
         // Create shared state
         let state = TimerState::new();
         self.state = Some(state.clone());
@@ -190,8 +214,10 @@ impl Handler for TimerHandler {
             "set-interval",
             pact_result_host_fn(move |input: Value| {
                 let state = state_interval.clone();
+                let perms = perms.clone();
                 async move {
                     let (name, interval_ms) = parse_set_interval(&input)?;
+                    check_interval(&perms, interval_ms)?;
 
                     // Get actor handle
                     let actor_handle = {
@@ -328,6 +354,17 @@ fn parse_set_interval(input: &Value) -> Result<(String, u64), Value> {
         }
         _ => Err(Value::String("Expected tuple(string, u64)".to_string())),
     }
+}
+
+/// The grant's sleep bounds must admit `interval_ms`.
+fn check_interval(perms: &TimingPermissions, interval_ms: u64) -> Result<(), Value> {
+    if interval_ms < perms.min_sleep_duration || interval_ms > perms.max_sleep_duration {
+        return Err(Value::String(format!(
+            "permission denied: interval {interval_ms} ms is outside the granted {}..={} ms",
+            perms.min_sleep_duration, perms.max_sleep_duration
+        )));
+    }
+    Ok(())
 }
 
 fn parse_string(input: &Value) -> Result<String, Value> {

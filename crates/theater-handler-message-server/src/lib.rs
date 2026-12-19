@@ -30,7 +30,7 @@ pub mod events;
 
 use theater::actor::handle::ActorHandle;
 use theater::actor::types::ActorError;
-use theater::config::permissions::MessageServerPermissions;
+use theater::config::permissions::{HandlerPermission, MessageServerPermissions};
 use theater::handler::{Handler, HandlerContext, SharedActorInstance};
 use theater::messages::{
     ActorChannelClose, ActorChannelInitiated, ActorChannelMessage, ActorChannelOpen, ActorMessage,
@@ -763,6 +763,10 @@ impl Handler for MessageServerHandler {
         Box::new(instance)
     }
 
+    fn set_permissions(&mut self, permissions: Option<&HandlerPermission>) {
+        self.permissions = permissions.and_then(|p| p.message_server.clone());
+    }
+
     fn check_child_config(
         &self,
         config: &theater::config::actor_manifest::HandlerConfig,
@@ -921,6 +925,18 @@ impl Handler for MessageServerHandler {
         // Check if already satisfied
         if ctx.is_satisfied("theater:simple/message-server-host") {
             info!("theater:simple/message-server-host already satisfied, skipping");
+            return Ok(());
+        }
+
+        // Without the capability every call is refused, `register` too, so
+        // the actor never joins the router: it can neither send nor receive.
+        if self.permissions.is_none() {
+            theater::pack_bridge::define_refused(
+                imports,
+                &message_server_interface(),
+                "permission denied: message-server capability not granted (permission_policy.message_server)",
+            );
+            ctx.mark_satisfied("theater:simple/message-server-host");
             return Ok(());
         }
 

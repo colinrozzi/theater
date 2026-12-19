@@ -200,6 +200,32 @@ impl Default for HandlerPermissionPolicy {
     }
 }
 
+impl HandlerPermissionPolicy {
+    /// Refuse a policy no handler enforces. No handler reads `environment` or
+    /// `http_framework`, so nothing they grant is reachable: `inherit` and
+    /// `disallow` mean the same, and a `restrict` would limit nothing.
+    pub fn check_enforced(&self) -> Result<(), String> {
+        for (name, restricted) in [
+            (
+                "environment",
+                matches!(self.environment, HandlerInheritance::Restrict(_)),
+            ),
+            (
+                "http_framework",
+                matches!(self.http_framework, HandlerInheritance::Restrict(_)),
+            ),
+        ] {
+            if restricted {
+                return Err(format!(
+                    "permission_policy.{name}: restrict is not enforced (no handler reads \
+                     {name}); use disallow or inherit"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Apply inheritance policy to calculate effective permissions
 pub fn apply_inheritance_policy<T: Clone + RestrictWith<T>>(
     parent_capability: &Option<T>,

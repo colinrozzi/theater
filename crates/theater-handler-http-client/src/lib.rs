@@ -176,6 +176,10 @@ fn build_client(
         })
 }
 
+/// The refusal for an actor without the http_client capability.
+const NOT_GRANTED: &str =
+    "http-client: permission denied: http-client capability not granted (permission_policy.http_client)";
+
 /// The request's host must be in the config's allowlist and, when the grant
 /// lists hosts or methods, in those too.
 fn check_request(
@@ -184,6 +188,9 @@ fn check_request(
     method: &str,
     host: &str,
 ) -> Result<(), String> {
+    if permissions.is_none() {
+        return Err(NOT_GRANTED.to_string());
+    }
     if !allowed_hosts.iter().any(|h| h == host) {
         return Err(format!("http-client: host '{}' not in allowed_hosts", host));
     }
@@ -202,7 +209,7 @@ fn check_host(
         return Err(format!("http-client: host '{}' not in allowed_hosts", host));
     }
     let Some(perms) = permissions else {
-        return Err("http-client: no http-client capability".to_string());
+        return Err(NOT_GRANTED.to_string());
     };
     match &perms.allowed_hosts {
         Some(granted) if !granted.iter().any(|h| h == host) => Err(format!(

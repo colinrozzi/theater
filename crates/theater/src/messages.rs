@@ -102,6 +102,18 @@ use tokio::sync::oneshot;
 /// can render the tree.
 pub type ActorTreeRow = (TheaterId, String, Option<TheaterId>);
 
+/// What an actor was given at spawn, as it runs: the types of its handlers and
+/// its effective permissions (its spawner's set narrowed by its manifest's
+/// policy). Answers `GetActorGrants`, so a host can check a child against its
+/// manifest without reading logs.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ActorGrants {
+    /// Handler types, in the order the actor's registry holds them (a replay
+    /// handler first, when it replays).
+    pub handlers: Vec<String>,
+    pub permissions: crate::config::permissions::HandlerPermission,
+}
+
 /// # Theater Command
 ///
 /// Commands sent to the Theater runtime to manage actors and system resources.
@@ -307,6 +319,16 @@ pub enum TheaterCommand {
         response_tx: oneshot::Sender<Option<crate::actor::usage::ActorUsage>>,
     },
 
+    /// # Get what an actor was granted
+    ///
+    /// Its handler types and effective permissions ([`ActorGrants`]), from the
+    /// runtime's own record, fixed at spawn. `None` for an actor that isn't
+    /// running.
+    GetActorGrants {
+        actor_id: TheaterId,
+        response_tx: oneshot::Sender<Option<ActorGrants>>,
+    },
+
     /// # Restart an actor
     ///
     /// # Get actor state
@@ -497,6 +519,9 @@ impl TheaterCommand {
             }
             TheaterCommand::PeerTerminated { actor_id, peer } => {
                 format!("PeerTerminated: {:?} (peer {:?})", actor_id, peer)
+            }
+            TheaterCommand::GetActorGrants { actor_id, .. } => {
+                format!("GetActorGrants: {:?}", actor_id)
             }
             TheaterCommand::GetActorUsage { actor_id, .. } => {
                 format!("GetActorUsage: {:?}", actor_id)

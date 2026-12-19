@@ -12,7 +12,9 @@ use crate::config::inheritance::HandlerPermissionPolicy;
 use crate::config::permissions::HandlerPermission;
 use crate::handler::HandlerRegistry;
 use crate::id::TheaterId;
-use crate::messages::{ActorMessage, ActorStatus, ActorTreeRow, SubscribeReply, TheaterCommand};
+use crate::messages::{
+    ActorGrants, ActorMessage, ActorStatus, ActorTreeRow, SubscribeReply, TheaterCommand,
+};
 use crate::messages::{ChannelId, ChannelParticipant};
 use crate::pack_bridge::{CachingPackRuntime, MetadataWithHashes, Value};
 use crate::replay::ReplayHandler;
@@ -203,6 +205,8 @@ pub struct ActorProcess<E: crate::executor::Spawn> {
     /// manifest policy (root's for an actor the host started). An actor it
     /// spawns starts from this set and can only narrow it.
     pub permissions: HandlerPermission,
+    /// The types of the handlers it runs with, in order (for `GetActorGrants`).
+    pub handlers: Vec<String>,
     /// Fresh copies of the actor's own handlers, with its configs: the
     /// templates for any actor it spawns, in place of the host's.
     pub child_handlers: HandlerRegistry,
@@ -573,6 +577,16 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
                         error!("Failed to send actor status: {:?}", e);
                     }
                 }
+                TheaterCommand::GetActorGrants {
+                    actor_id,
+                    response_tx,
+                } => {
+                    let grants = self.actors.get(&actor_id).map(|proc| ActorGrants {
+                        handlers: proc.handlers.clone(),
+                        permissions: proc.permissions.clone(),
+                    });
+                    let _ = response_tx.send(grants);
+                }
                 TheaterCommand::GetActorUsage {
                     actor_id,
                     response_tx,
@@ -903,14 +917,21 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
                     )
                     .await
                 }
-                None => Ok(ActorHandlers {
-                    registry: self.handler_registry.clone(),
-                    child_handlers: self.handler_registry.clone(),
-                    permissions: HandlerPermission::calculate_effective(
+                None => {
+                    let permissions = HandlerPermission::calculate_effective(
                         &HandlerPermission::root(),
                         &HandlerPermissionPolicy::default(),
-                    ),
-                }),
+                    );
+                    // Its handlers hold the grant it is recorded with.
+                    let registry = self
+                        .handler_registry
+                        .clone_with_configs(&[], Some(&permissions));
+                    Ok(ActorHandlers {
+                        child_handlers: registry.clone(),
+                        registry,
+                        permissions,
+                    })
+                }
             },
             // Spawned by an actor: start from what the spawner has. If the
             // spawner is gone there is nothing to narrow from, so refuse
@@ -955,6 +976,7 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
             }
         };
         handler_registry.set_parent_id(parent_id);
+        let handler_names = handler_registry.names();
 
         // Start the actor in a detached task. The pack runtime (and the
         // wasmtime Engine inside it) is shared across every spawn —
@@ -1035,6 +1057,7 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
             shutdown_controller,
             metadata: actor_metadata,
             permissions,
+            handlers: handler_names,
             child_handlers,
             usage,
         };
@@ -1305,6 +1328,10 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
     ) -> Result<ActorHandlers> {
         // Control caps (runtime) default-deny, so an actor gets them only by
         // declaring an explicit restrict grant, and never beyond its parent's.
+        manifest
+            .permission_policy
+            .check_enforced()
+            .map_err(|e| anyhow::anyhow!("manifest {}: {}", manifest.name, e))?;
         let effective = manifest.calculate_effective_permissions(parent_permissions);
         self.handler_registry
             .check_deny_blocks(&manifest.handlers)

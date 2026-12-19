@@ -852,6 +852,46 @@ impl Handler for RuntimeHandler {
             }),
         );
 
+        // get-actor-grants: func(id) -> result<string, runtime-error>  (inspect, or children for its own)
+        imports.define(
+            "theater:simple/runtime",
+            "get-actor-grants",
+            pact_result_host_fn({
+                let permissions = permissions.clone();
+                let children = children.clone();
+                let theater_tx = theater_tx.clone();
+                move |input: Value| {
+                    let permissions = permissions.clone();
+                    let children = children.clone();
+                    let theater_tx = theater_tx.clone();
+                    async move {
+                        let target = parse_target(input)?;
+                        require_target(&permissions, false, &children, target)?;
+                        ensure_live(&theater_tx, &children, target).await?;
+                        let (rtx, rrx) = oneshot::channel();
+                        theater_tx
+                            .send(TheaterCommand::GetActorGrants {
+                                actor_id: target,
+                                response_tx: rtx,
+                            })
+                            .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+                        match rrx.await {
+                            Ok(Some(g)) => {
+                                serde_json::to_string(&g).map(Value::String).map_err(|e| {
+                                    RuntimeError::Internal(format!("serialize grants: {}", e))
+                                        .into()
+                                })
+                            }
+                            Ok(None) => {
+                                Err(Value::from(RuntimeError::ActorNotFound(target.to_string())))
+                            }
+                            Err(_) => Err(Value::from(RuntimeError::RuntimeUnavailable)),
+                        }
+                    }
+                }
+            }),
+        );
+
         // stop-actor: func(id) -> result<_, runtime-error>  (mutate, or children for its own; graceful)
         imports.define(
             "theater:simple/runtime",
@@ -1475,6 +1515,7 @@ mod tests {
                 "get-actor-status",
                 "get-actor-state",
                 "get-actor-manifest",
+                "get-actor-grants",
             ] {
                 let (r, why) = call(&fns, f, target.clone()).await;
                 assert_eq!(r, "permission-denied", "{f} {other}: {why:?}");

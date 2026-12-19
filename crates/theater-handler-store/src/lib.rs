@@ -59,7 +59,7 @@ impl Drop for PhaseLog {
 use serde::{Deserialize, Serialize};
 use theater::actor::handle::ActorHandle;
 use theater::actor::types::ActorError;
-use theater::config::permissions::StorePermissions;
+use theater::config::permissions::{HandlerPermission, StorePermissions};
 use theater::handler::{Handler, HandlerContext, SharedActorInstance};
 use theater::shutdown::ShutdownReceiver;
 use theater_store::{ContentRef, ContentStore, Label};
@@ -272,6 +272,10 @@ impl Handler for StoreHandler {
         }
     }
 
+    fn set_permissions(&mut self, permissions: Option<&HandlerPermission>) {
+        self.permissions = permissions.and_then(|p| p.store.clone());
+    }
+
     fn setup(
         &mut self,
         _actor_handle: ActorHandle,
@@ -355,6 +359,16 @@ impl Handler for StoreHandler {
         // Check if already satisfied
         if ctx.is_satisfied("theater:simple/store") {
             info!("theater:simple/store already satisfied, skipping");
+            return Ok(());
+        }
+
+        if self.permissions.is_none() {
+            theater::pack_bridge::define_refused(
+                imports,
+                &store_interface(),
+                "permission denied: store capability not granted (permission_policy.store)",
+            );
+            ctx.mark_satisfied("theater:simple/store");
             return Ok(());
         }
 
