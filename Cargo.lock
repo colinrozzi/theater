@@ -3606,6 +3606,7 @@ dependencies = [
  "theater-handler-lifecycle",
  "theater-handler-loop",
  "theater-handler-message-server",
+ "theater-handler-podman",
  "theater-handler-process",
  "theater-handler-rpc",
  "theater-handler-runtime",

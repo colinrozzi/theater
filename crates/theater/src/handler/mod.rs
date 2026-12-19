@@ -193,7 +193,8 @@ impl HandlerRegistry {
     /// bakes in the actor's effective permissions (via `set_permissions`) so the
     /// runtime-side capability gate has the actor's grant. `permissions` is the
     /// effective `HandlerPermission` computed from the manifest's policy; `None`
-    /// means no grants (default-deny for the gated handlers).
+    /// means no grants (default-deny for the gated handlers). A handler with a
+    /// deny block (`deny = true`) is left out.
     pub fn clone_with_configs(
         &self,
         configs: &[HandlerConfig],
@@ -202,6 +203,9 @@ impl HandlerRegistry {
         let mut new_registry = HandlerRegistry::new();
         for handler in &self.handlers {
             let matching_config = configs.iter().find(|c| c.type_name() == handler.name());
+            if matching_config.is_some_and(|c| c.denied()) {
+                continue;
+            }
             let mut instance = handler.create_instance(matching_config);
             instance.set_permissions(permissions);
             new_registry.handlers.push(instance);
@@ -217,13 +221,14 @@ impl HandlerRegistry {
     /// is the spawner's own handlers, and every config must first pass the
     /// matching handler's [`Handler::check_child_config`]. A handler with no
     /// config is inherited from the spawner as is, so a child never gets more
-    /// than its spawner had.
+    /// than its spawner had; one with a deny block is left out, for the child
+    /// and so for all its descendants.
     pub fn narrow_with_configs(
         &self,
         configs: &[HandlerConfig],
         permissions: Option<&crate::config::permissions::HandlerPermission>,
     ) -> Result<Self, String> {
-        for config in configs {
+        for config in configs.iter().filter(|c| !c.denied()) {
             if let Some(handler) = self
                 .handlers
                 .iter()
@@ -235,6 +240,32 @@ impl HandlerRegistry {
             }
         }
         Ok(self.clone_with_configs(configs, permissions))
+    }
+
+    /// Check a manifest's deny blocks (`deny = true`, ticket 0352) against
+    /// `self`, the host's handlers: each is `deny = true` and nothing else, is
+    /// the only block for its type, and names a type the host has. A deny for a
+    /// type the spawner lacks is accepted (there is nothing to leave out), but
+    /// an unknown name is refused, so a misspelt deny can't fail open.
+    pub fn check_deny_blocks(&self, configs: &[HandlerConfig]) -> Result<(), String> {
+        for config in configs {
+            let name = config.type_name();
+            config
+                .check_deny()
+                .map_err(|e| format!("[[handler]] '{name}': {e}"))?;
+            if !config.denied() {
+                continue;
+            }
+            if !self.handlers.iter().any(|h| h.name() == name) {
+                return Err(format!("[[handler]] '{name}': no handler type '{name}'"));
+            }
+            if configs.iter().filter(|c| c.type_name() == name).count() > 1 {
+                return Err(format!(
+                    "[[handler]] '{name}': a deny block must be the only block for its type"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Check a host path a child's config names against this registry's

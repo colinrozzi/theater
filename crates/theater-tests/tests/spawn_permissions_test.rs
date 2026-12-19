@@ -24,11 +24,14 @@ use theater::utils::ResourceCache;
 use theater::SpawnError;
 use theater_handler_filesystem::FileSystemHandler;
 use theater_handler_http_client::HttpClientHandler;
+use theater_handler_loop::LoopHandler;
 use theater_handler_message_server::{MessageRouter, MessageServerConfig, MessageServerHandler};
+use theater_handler_podman::{PodmanHandler, PodmanHandlerConfig};
 use theater_handler_process::{ProcessHandler, ProcessHandlerConfig};
 use theater_handler_rpc::{RpcHandler, RpcHandlerConfig};
 use theater_handler_self::{SelfHandler, SelfHostConfig};
 use theater_handler_store::{StoreHandler, StoreHandlerConfig};
+use theater_handler_terminal::{TerminalHandler, TerminalHandlerConfig};
 use tokio::sync::{mpsc, oneshot};
 
 const SPAWN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -548,4 +551,119 @@ async fn spawner_that_is_not_running_is_refused() {
         .await
         .expect_err("no spawner, no permissions to narrow from");
     assert!(err.to_string().contains("not running"), "{err}");
+}
+
+/// `[[handler]] type = handler` with `deny = ...` and `extra` settings.
+fn deny_block(handler: &str, deny: bool, extra: &[(&str, bool)]) -> HandlerConfig {
+    let mut table: std::collections::BTreeMap<&str, bool> = extra.iter().copied().collect();
+    table.insert("deny", deny);
+    HandlerConfig::new(handler, table)
+}
+
+fn deny(handler: &str) -> HandlerConfig {
+    deny_block(handler, true, &[])
+}
+
+fn names(registry: &HandlerRegistry) -> Vec<String> {
+    registry
+        .get_handlers()
+        .iter()
+        .map(|h| h.name().to_string())
+        .collect()
+}
+
+/// podman, loop and terminal have no permission policy and nothing to narrow,
+/// so a deny block is the only way to keep them from a child (ticket 0352).
+/// Denied, the child doesn't hold them, so neither does its child, whatever
+/// that one's manifest asks.
+#[test]
+fn a_deny_block_leaves_the_handler_out_for_the_child_and_its_children() {
+    let mut host = HandlerRegistry::new();
+    host.register(PodmanHandler::new(PodmanHandlerConfig {}));
+    host.register(LoopHandler::new());
+    host.register(TerminalHandler::new(TerminalHandlerConfig {
+        raw_mode: None,
+    }));
+
+    let inherits = host.narrow_with_configs(&[], None).unwrap();
+    assert_eq!(names(&inherits), ["podman", "loop", "terminal"]);
+
+    let child = host
+        .narrow_with_configs(&[deny("podman"), deny("loop"), deny("terminal")], None)
+        .unwrap();
+    assert!(names(&child).is_empty(), "{:?}", names(&child));
+
+    let grandchild = child
+        .narrow_with_configs(
+            &[
+                HandlerConfig::unit("podman"),
+                HandlerConfig::unit("loop"),
+                HandlerConfig::unit("terminal"),
+            ],
+            None,
+        )
+        .unwrap();
+    assert!(names(&grandchild).is_empty(), "{:?}", names(&grandchild));
+
+    // Host-started actors take deny blocks too.
+    let started = host.clone_with_configs(&[deny("podman")], None);
+    assert_eq!(names(&started), ["loop", "terminal"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_denied_handler_is_gone_and_an_import_of_it_is_refused() {
+    let (_base, root) = dirs();
+    let tx = start_runtime(&root);
+    let parent = spawn(&tx, manifest("parent", vec![]), None)
+        .await
+        .expect("host-started parent");
+
+    // state-test doesn't import process: denying it changes nothing it needs.
+    let child = spawn(
+        &tx,
+        manifest("no-process", vec![deny("process")]),
+        Some(parent),
+    )
+    .await
+    .expect("a child may be denied a handler it doesn't use");
+    // Its child may deny it again: the host has the type, the spawner doesn't.
+    spawn(
+        &tx,
+        manifest("g-no-process", vec![deny("process")]),
+        Some(child),
+    )
+    .await
+    .expect("denying a type the spawner lacks is accepted");
+
+    // A misspelt deny must not fail open.
+    let err = spawn(&tx, manifest("typo", vec![deny("proces")]), Some(parent))
+        .await
+        .expect_err("a deny for an unknown type is refused");
+    assert!(
+        err.to_string().contains("no handler type 'proces'"),
+        "{err}"
+    );
+
+    // It imports theater:simple/self: denied, no handler provides it.
+    let mut no_self = manifest("no-self", vec![]);
+    no_self.handlers = vec![deny("self")];
+    let err = spawn(&tx, no_self, Some(parent))
+        .await
+        .expect_err("an actor that imports a denied handler doesn't start");
+    assert!(err.to_string().contains("theater:simple/self"), "{err}");
+
+    // A deny block is `deny = true` and nothing else, alone for its type.
+    for (name, handlers) in [
+        ("deny-false", vec![deny_block("process", false, &[])]),
+        (
+            "deny-extra",
+            vec![deny_block("process", true, &[("inherit_env", true)])],
+        ),
+        ("deny-twice", vec![deny("process"), programs(&["git"])]),
+    ] {
+        let err = spawn(&tx, manifest(name, handlers), Some(parent))
+            .await
+            .expect_err("a malformed deny block is refused");
+        assert!(err.to_string().contains("'process'"), "{name}: {err}");
+    }
 }
