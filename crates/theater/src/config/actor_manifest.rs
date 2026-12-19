@@ -147,6 +147,27 @@ impl HandlerConfig {
             .unwrap_or_default()
     }
 
+    /// A deny block, `deny = true`: the actor gets no handler of this type at
+    /// all, so neither do its children (ticket 0352). It must be the only
+    /// block for its type and carry no other keys
+    /// ([`Self::check_deny`]).
+    pub fn denied(&self) -> bool {
+        self.raw.contains_key("deny")
+    }
+
+    /// Check a block's `deny` key: if present it must be `true`, with no
+    /// settings beside `type`.
+    pub fn check_deny(&self) -> Result<(), String> {
+        match self.raw.get("deny") {
+            None => Ok(()),
+            Some(toml::Value::Boolean(true)) if self.raw.len() == 2 => Ok(()),
+            Some(toml::Value::Boolean(true)) => {
+                Err("a deny block takes no other settings".to_string())
+            }
+            Some(_) => Err("deny must be true (leave the block out to inherit)".to_string()),
+        }
+    }
+
     /// Deserialize this handler's typed config from the raw table. The `type` key
     /// is dropped first so configs that `deny_unknown_fields` still parse.
     pub fn parse<T: serde::de::DeserializeOwned>(&self) -> Result<T, toml::de::Error> {

@@ -280,6 +280,23 @@ Paths are under `crates/`; "rt" is `theater/src/theater_runtime.rs`.
   handlers (random, timer, and the config-less ones) accept any config
   (the default `check_child_config`). A block that is left out inherits
   the spawner's config.
+- **A deny block takes a handler away** (ticket 0352, 2026-12-19). Any
+  `[[handler]]` block may be `deny = true` and nothing else:
+  `[[handler]] type = "podman"` / `deny = true`. That handler is left out
+  of the actor's registry (`HandlerRegistry::clone_with_configs`,
+  `theater/src/handler/mod.rs`), host-started or spawned, so the actor
+  doesn't hold it and, since a child's handlers are copies of its
+  spawner's, no descendant gets it back whatever its manifest says. It is
+  the only way to keep podman, loop or terminal from a child (they have no
+  `permission_policy` entry and nothing to narrow). An actor whose package
+  imports a denied handler's interface is refused at spawn with
+  `No handler provides interface '...'`; it never runs. `check_deny_blocks`
+  (same file, called at the start of `create_handler_registry_for_manifest`)
+  refuses `deny = false`, a deny block with other settings, and a deny
+  block beside another block of its type. Denying a type the spawner
+  doesn't have is accepted. Tests: `a_deny_block_leaves_the_handler_out_*`
+  and `a_denied_handler_is_gone_*` in
+  `theater-tests/tests/spawn_permissions_test.rs`.
 - **tcp address allowlists** (ticket 0075 follow-up, 2026-11-07).
   `allowed_listen` and `allowed_connect` (`theater-handler-tcp/src/lib.rs:85`)
   are checked by `listen()` and `connect()` before any socket is made

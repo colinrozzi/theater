@@ -65,7 +65,8 @@ pub fn validate_manifest_permissions(
     manifest: &ManifestConfig,
     effective_permissions: &HandlerPermission,
 ) -> PermissionResult<()> {
-    for handler_config in &manifest.handlers {
+    // A deny block asks for nothing.
+    for handler_config in manifest.handlers.iter().filter(|c| !c.denied()) {
         let handler = handler_config.type_name();
         let exceeds = |reason: String| PermissionError::ConfigExceedsPermissions {
             reason: format!("[[handler]] '{}': {}", handler, reason),
