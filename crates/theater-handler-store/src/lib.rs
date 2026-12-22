@@ -6,7 +6,7 @@
 //!
 //! ## Features
 //!
-//! - Content-addressed storage with SHA1 hashing
+//! - Content-addressed storage; refs name their hash (`sha256:<hex>`, or SHA-1 for older stores)
 //! - Label-based content management
 //! - Store, retrieve, list, and delete operations
 //! - Permission-based access control
