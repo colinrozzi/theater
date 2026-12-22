@@ -62,7 +62,9 @@ use theater::actor::types::ActorError;
 use theater::config::permissions::{HandlerPermission, StorePermissions};
 use theater::handler::{Handler, HandlerContext, SharedActorInstance};
 use theater::shutdown::ShutdownReceiver;
-use theater_store::{ContentRef, ContentStore, Label};
+use theater_store::{
+    check_content_ref, check_label, check_store_id, ContentRef, ContentStore, Label,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct StoreHandlerConfig {
@@ -152,9 +154,18 @@ impl StoreHandler {
 
 fn parse_content_ref(value: &Value) -> Result<ContentRef, Value> {
     match value {
-        Value::String(hash) => Ok(ContentRef::new(hash.clone())),
+        Value::String(hash) => {
+            check_content_ref(hash).map_err(|e| Value::String(e.to_string()))?;
+            Ok(ContentRef::new(hash.clone()))
+        }
         _ => Err(Value::String("Expected string for content-ref".to_string())),
     }
+}
+
+/// A label from an actor: a relative path of plain segments, never one that leaves `labels/`
+fn parse_label(name: String) -> Result<Label, Value> {
+    check_label(&name).map_err(|e| Value::String(e.to_string()))?;
+    Ok(Label::new(name))
 }
 
 fn parse_store_id(input: &Value) -> Result<String, Value> {
@@ -375,26 +386,43 @@ impl Handler for StoreHandler {
         // Clone base_path and store_id for use in each closure
         let bp_new = self.base_path.clone();
         let configured_store_id = self.store_id.clone();
-        let bp_store = self.base_path.clone();
-        let bp_get = self.base_path.clone();
-        let bp_exists = self.base_path.clone();
-        let bp_label = self.base_path.clone();
-        let bp_get_by_label = self.base_path.clone();
-        let bp_remove_label = self.base_path.clone();
-        let bp_store_at_label = self.base_path.clone();
-        let bp_replace_content = self.base_path.clone();
-        let bp_replace_at = self.base_path.clone();
-        let bp_list_all = self.base_path.clone();
-        let bp_calc_size = self.base_path.clone();
-        let bp_list_labels = self.base_path.clone();
+        // where an actor's stores live, and the one store its manifest fixes, if any (make_store)
+        let scope = (self.base_path.clone(), self.store_id.clone());
+        let bp_store = scope.clone();
+        let bp_get = scope.clone();
+        let bp_exists = scope.clone();
+        let bp_label = scope.clone();
+        let bp_get_by_label = scope.clone();
+        let bp_remove_label = scope.clone();
+        let bp_store_at_label = scope.clone();
+        let bp_replace_content = scope.clone();
+        let bp_replace_at = scope.clone();
+        let bp_list_all = scope.clone();
+        let bp_calc_size = scope.clone();
+        let bp_list_labels = scope.clone();
 
-        // Helper to create store from id with optional base path
-        fn make_store(store_id: &str, base_path: &Option<std::path::PathBuf>) -> ContentStore {
-            if let Some(ref bp) = base_path {
+        // The store an actor names: its id must be one plain name (an id is a directory, and an
+        // absolute or `..` id would put the store anywhere), and, when the manifest fixes the store
+        // (`store_id`), that one: an actor reaches no other store, its siblings' included.
+        fn make_store(
+            store_id: &str,
+            scope: &(Option<std::path::PathBuf>, Option<String>),
+        ) -> Result<ContentStore, Value> {
+            let (base_path, configured) = scope;
+            check_store_id(store_id).map_err(|e| Value::String(e.to_string()))?;
+            if let Some(ref id) = configured {
+                if store_id != id {
+                    return Err(Value::String(format!(
+                        "store {:?} isn't this actor's: its manifest names store {:?}",
+                        store_id, id
+                    )));
+                }
+            }
+            Ok(if let Some(ref bp) = base_path {
                 ContentStore::from_id_with_base_path(store_id, bp.clone())
             } else {
                 ContentStore::from_id(store_id)
-            }
+            })
         }
 
         // new() -> result<string, string>
@@ -472,7 +500,7 @@ impl Handler for StoreHandler {
                         }
                     };
 
-                    let store = make_store(&store_id, &bp);
+                    let store = make_store(&store_id, &bp)?;
                     let content_ref = store.store(content).await;
                     debug!("Content stored successfully: {}", content_ref.hash());
 
@@ -490,7 +518,7 @@ impl Handler for StoreHandler {
                 async move {
                     let _ph = PhaseLog::new("store.get");
                     let (store_id, content_ref) = parse_store_id_and_ref(&input)?;
-                    let store = make_store(&store_id, &bp);
+                    let store = make_store(&store_id, &bp)?;
 
                     match store.get(&content_ref).await {
                         Ok(content) => {
@@ -518,7 +546,7 @@ impl Handler for StoreHandler {
                 async move {
                     let _ph = PhaseLog::new("store.exists");
                     let (store_id, content_ref) = parse_store_id_and_ref(&input)?;
-                    let store = make_store(&store_id, &bp);
+                    let store = make_store(&store_id, &bp)?;
 
                     let exists = store.exists(&content_ref).await;
                     debug!("Content existence checked successfully");
@@ -535,8 +563,8 @@ impl Handler for StoreHandler {
                 async move {
                     let _ph = PhaseLog::new("store.label");
                     let (store_id, label_string, content_ref) = parse_store_label_ref(&input)?;
-                    let store = make_store(&store_id, &bp);
-                    let label = Label::new(label_string);
+                    let store = make_store(&store_id, &bp)?;
+                    let label = parse_label(label_string)?;
 
                     match store.label(&label, &content_ref).await {
                         Ok(_) => {
@@ -560,8 +588,8 @@ impl Handler for StoreHandler {
                 async move {
                     let _ph = PhaseLog::new("store.get_by_label");
                     let (store_id, label_string) = parse_store_id_and_label(&input)?;
-                    let store = make_store(&store_id, &bp);
-                    let label = Label::new(label_string);
+                    let store = make_store(&store_id, &bp)?;
+                    let label = parse_label(label_string)?;
 
                     match store.get_by_label(&label).await {
                         Ok(content_ref_opt) => {
@@ -595,8 +623,8 @@ impl Handler for StoreHandler {
                 async move {
                     let _ph = PhaseLog::new("store.remove_label");
                     let (store_id, label_string) = parse_store_id_and_label(&input)?;
-                    let store = make_store(&store_id, &bp);
-                    let label = Label::new(label_string);
+                    let store = make_store(&store_id, &bp)?;
+                    let label = parse_label(label_string)?;
 
                     match store.remove_label(&label).await {
                         Ok(_) => {
@@ -620,8 +648,8 @@ impl Handler for StoreHandler {
                 async move {
                     let _ph = PhaseLog::new("store.store_at_label");
                     let (store_id, label_string, content) = parse_store_label_content(&input)?;
-                    let store = make_store(&store_id, &bp);
-                    let label = Label::new(label_string);
+                    let store = make_store(&store_id, &bp)?;
+                    let label = parse_label(label_string)?;
 
                     match store.store_at_label(&label, content).await {
                         Ok(content_ref) => {
@@ -645,8 +673,8 @@ impl Handler for StoreHandler {
                 async move {
                     let _ph = PhaseLog::new("store.replace_content_at_label");
                     let (store_id, label_string, content) = parse_store_label_content(&input)?;
-                    let store = make_store(&store_id, &bp);
-                    let label = Label::new(label_string);
+                    let store = make_store(&store_id, &bp)?;
+                    let label = parse_label(label_string)?;
 
                     match store.replace_content_at_label(&label, content).await {
                         Ok(content_ref) => {
@@ -670,8 +698,8 @@ impl Handler for StoreHandler {
                 async move {
                     let _ph = PhaseLog::new("store.replace_at_label");
                     let (store_id, label_string, content_ref) = parse_store_label_ref(&input)?;
-                    let store = make_store(&store_id, &bp);
-                    let label = Label::new(label_string);
+                    let store = make_store(&store_id, &bp)?;
+                    let label = parse_label(label_string)?;
 
                     match store.replace_at_label(&label, &content_ref).await {
                         Ok(_) => {
@@ -695,7 +723,7 @@ impl Handler for StoreHandler {
                 async move {
                     let _ph = PhaseLog::new("store.list_all_content");
                     let store_id = parse_store_id(&input)?;
-                    let store = make_store(&store_id, &bp);
+                    let store = make_store(&store_id, &bp)?;
 
                     match store.list_all_content().await {
                         Ok(content_refs) => {
@@ -727,7 +755,7 @@ impl Handler for StoreHandler {
                 async move {
                     let _ph = PhaseLog::new("store.calculate_total_size");
                     let store_id = parse_store_id(&input)?;
-                    let store = make_store(&store_id, &bp);
+                    let store = make_store(&store_id, &bp)?;
 
                     match store.calculate_total_size().await {
                         Ok(total_size) => {
@@ -751,7 +779,7 @@ impl Handler for StoreHandler {
                 async move {
                     let _ph = PhaseLog::new("store.list_labels");
                     let store_id = parse_store_id(&input)?;
-                    let store = make_store(&store_id, &bp);
+                    let store = make_store(&store_id, &bp)?;
 
                     match store.list_labels().await {
                         Ok(labels) => {
