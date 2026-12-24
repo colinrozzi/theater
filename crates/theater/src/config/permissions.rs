@@ -916,8 +916,15 @@ mod tests {
     /// `built_in_only` narrows: a child keeps it, and may take it on
     #[test]
     fn test_runtime_built_in_only() {
-        let children = RuntimePermissions { children: true, ..Default::default() };
-        let built_in = RuntimePermissions { children: true, built_in_only: true, ..Default::default() };
+        let children = RuntimePermissions {
+            children: true,
+            ..Default::default()
+        };
+        let built_in = RuntimePermissions {
+            children: true,
+            built_in_only: true,
+            ..Default::default()
+        };
         // a parent held to built-ins may not grant a child free of them
         assert_eq!(built_in.partial_cmp(&children), None);
         assert!(built_in.partial_cmp(&built_in).is_some());
