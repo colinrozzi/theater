@@ -422,6 +422,12 @@ pub struct RuntimePermissions {
     /// shutdown-runtime. `mutate` includes it.
     #[serde(default)]
     pub children: bool,
+    /// A restriction, not a capability: spawn only the host's built-in
+    /// packages (`RuntimeHandler::with_built_in`), by name. A spawn that brings
+    /// its own wasm bytes, or names any other package (a file, a URL), is
+    /// refused. Once set it holds for every actor below: a child may not drop it.
+    #[serde(default)]
+    pub built_in_only: bool,
 }
 impl PartialOrd for RuntimePermissions {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
@@ -430,6 +436,7 @@ impl PartialOrd for RuntimePermissions {
         if (other.inspect && !self.inspect)
             || (other.mutate && !self.mutate)
             || (other.children && !(self.children || self.mutate))
+            || (self.built_in_only && !other.built_in_only)
         {
             return None;
         }
@@ -497,6 +504,7 @@ impl HandlerPermission {
                 inspect: true,
                 mutate: true,
                 children: true,
+                built_in_only: false,
             }),
             store: Some(StorePermissions),
             timing: Some(TimingPermissions {
@@ -730,6 +738,8 @@ impl RestrictWith<RuntimePermissions> for RuntimePermissions {
             mutate: self.mutate && restriction.mutate,
             children: (self.children || self.mutate)
                 && (restriction.children || restriction.mutate),
+            // a restriction: either side's holds
+            built_in_only: self.built_in_only || restriction.built_in_only,
         }
     }
 }
@@ -848,11 +858,13 @@ mod tests {
             inspect: true,
             mutate: true,
             children: false,
+            built_in_only: false,
         };
         let inspect_only = RuntimePermissions {
             inspect: true,
             mutate: false,
             children: false,
+            built_in_only: false,
         };
         let none = RuntimePermissions::default();
 
@@ -878,16 +890,19 @@ mod tests {
             inspect: true,
             mutate: true,
             children: false,
+            built_in_only: false,
         };
         let inspect_only = RuntimePermissions {
             inspect: true,
             mutate: false,
             children: false,
+            built_in_only: false,
         };
         let mutate_only = RuntimePermissions {
             inspect: false,
             mutate: true,
             children: false,
+            built_in_only: false,
         };
         // Restricting full by inspect-only yields inspect-only.
         assert_eq!(full.restrict_with(&inspect_only), inspect_only);
@@ -896,6 +911,28 @@ mod tests {
             inspect_only.restrict_with(&mutate_only),
             RuntimePermissions::default()
         );
+    }
+
+    /// `built_in_only` narrows: a child keeps it, and may take it on
+    #[test]
+    fn test_runtime_built_in_only() {
+        let children = RuntimePermissions {
+            children: true,
+            ..Default::default()
+        };
+        let built_in = RuntimePermissions {
+            children: true,
+            built_in_only: true,
+            ..Default::default()
+        };
+        // a parent held to built-ins may not grant a child free of them
+        assert_eq!(built_in.partial_cmp(&children), None);
+        assert!(built_in.partial_cmp(&built_in).is_some());
+        // a free parent may hold a child to them
+        assert!(children.partial_cmp(&built_in).is_some());
+        // restricting either way keeps the restriction
+        assert_eq!(children.restrict_with(&built_in), built_in);
+        assert_eq!(built_in.restrict_with(&children), built_in);
     }
 
     /// 0284: `children` is its own grant, which `mutate` includes.
