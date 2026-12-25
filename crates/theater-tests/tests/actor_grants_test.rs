@@ -148,6 +148,7 @@ async fn grants_are_the_running_handlers_and_the_narrowed_permissions() {
             inspect: false,
             mutate: false,
             children: true,
+            built_in_only: false,
         }),
         ..Default::default()
     };
@@ -167,6 +168,7 @@ async fn grants_are_the_running_handlers_and_the_narrowed_permissions() {
             inspect: false,
             mutate: false,
             children: true,
+            built_in_only: false,
         }),
         ..root.clone()
     };

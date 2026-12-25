@@ -250,6 +250,11 @@ fn require(perms: &Option<RuntimePermissions>, mutate: bool) -> Result<(), Runti
 /// or killed through the handler, or when a call finds it has exited.
 type Children = Arc<Mutex<HashSet<TheaterId>>>;
 
+/// Whether this actor may spawn only the host's built-in packages
+fn built_in_only(perms: &Option<RuntimePermissions>) -> bool {
+    perms.as_ref().is_some_and(|p| p.built_in_only)
+}
+
 /// Enforce spawn / spawn-and-wait: `mutate`, or `children`.
 fn require_spawn(perms: &Option<RuntimePermissions>) -> Result<(), RuntimeError> {
     let p = perms
@@ -356,9 +361,9 @@ pub struct RuntimeHandler {
     /// `static_package = true` fetch the wasm through this cache instead of
     /// re-resolving every time.
     resource_cache: Option<Arc<ResourceCache>>,
-    /// Optional package name the host serves from its own bytes (see
+    /// Package names the host serves from its own bytes (see
     /// [`RuntimeHandler::with_built_in`]).
-    built_in: Option<BuiltIn>,
+    built_in: Arc<Vec<BuiltIn>>,
     permissions: Option<RuntimePermissions>,
     /// The ids this instance spawned, for a `children` grant. Never shared
     /// between actors: [`Self::fresh`] starts each instance empty.
@@ -380,7 +385,7 @@ impl RuntimeHandler {
             event_tx,
             event_rx: Arc::new(Mutex::new(Some(event_rx))),
             resource_cache: None,
-            built_in: None,
+            built_in: Arc::new(Vec::new()),
             permissions,
             children: Children::default(),
         }
@@ -395,13 +400,19 @@ impl RuntimeHandler {
 
     /// Serve `wasm` for any spawn whose manifest has `package = name`, before
     /// any cache, file or URL lookup and whatever `static_package` says. A host
-    /// uses this to let actors spawn its own embedded component by name, so
-    /// the child always runs the bytes the host was built with.
+    /// uses this to let actors spawn its own embedded components by name, so
+    /// a child always runs the bytes the host was built with. Call it once per
+    /// package; a name given again replaces its bytes.
     pub fn with_built_in(mut self, name: impl Into<String>, wasm: Arc<Vec<u8>>) -> Self {
-        self.built_in = Some(BuiltIn {
-            name: name.into(),
-            wasm,
-        });
+        let name = name.into();
+        let mut all: Vec<BuiltIn> = self
+            .built_in
+            .iter()
+            .filter(|b| b.name != name)
+            .cloned()
+            .collect();
+        all.push(BuiltIn { name, wasm });
+        self.built_in = Arc::new(all);
         self
     }
 
@@ -542,8 +553,9 @@ impl Handler for RuntimeHandler {
                         let wasm_bytes = resolve_wasm(
                             &manifest,
                             provided_wasm_bytes,
-                            built_in.as_ref(),
+                            &built_in,
                             resource_cache.as_deref(),
+                            built_in_only(&permissions),
                         )
                         .await?;
 
@@ -615,7 +627,7 @@ impl Handler for RuntimeHandler {
                         };
 
                         let manifest = load_manifest(&manifest_path).await?;
-                        let wasm_bytes = resolve_wasm(&manifest, provided_wasm_bytes, built_in.as_ref(), resource_cache.as_deref()).await?;
+                        let wasm_bytes = resolve_wasm(&manifest, provided_wasm_bytes, &built_in, resource_cache.as_deref(), built_in_only(&permissions)).await?;
 
                         // Subscribe to the child's chain AT SPAWN (subscription_tx
                         // registers before init, so the terminal event can't be
@@ -1141,19 +1153,36 @@ async fn load_manifest(manifest_path: &str) -> Result<ManifestConfig, Value> {
     })
 }
 
-/// Resolve the actor's wasm bytes: caller-provided, the host's built-in package
-/// (`package` equal to its name), cached fetch (static_package + a wired cache),
-/// or a plain fetch. Failures map to `spawn-failure.wasm-fetch`.
+/// Resolve the actor's wasm bytes: caller-provided, one of the host's built-in
+/// packages (`package` equal to its name), cached fetch (static_package + a
+/// wired cache), or a plain fetch. Failures map to `spawn-failure.wasm-fetch`.
+/// Held to built-ins (`built_in_only`), only the second is allowed: anything
+/// else is `permission-denied`.
 async fn resolve_wasm(
     manifest: &ManifestConfig,
     provided: Option<Vec<u8>>,
-    built_in: Option<&BuiltIn>,
+    built_in: &[BuiltIn],
     cache: Option<&ResourceCache>,
+    built_in_only: bool,
 ) -> Result<Vec<u8>, Value> {
+    if built_in_only {
+        if provided.is_some() {
+            return Err(Value::from(RuntimeError::PermissionDenied(
+                "spawning only built-in packages: no wasm bytes of the caller's".into(),
+            )));
+        }
+        return match built_in.iter().find(|b| b.name == manifest.package) {
+            Some(b) => Ok((*b.wasm).clone()),
+            None => Err(Value::from(RuntimeError::PermissionDenied(format!(
+                "spawning only built-in packages: {:?} isn't one",
+                manifest.package
+            )))),
+        };
+    }
     if let Some(bytes) = provided {
         return Ok(bytes);
     }
-    if let Some(b) = built_in.filter(|b| b.name == manifest.package) {
+    if let Some(b) = built_in.iter().find(|b| b.name == manifest.package) {
         return Ok((*b.wasm).clone());
     }
     fn fetch_err(e: impl std::fmt::Display) -> Value {
@@ -1284,13 +1313,13 @@ mod tests {
         let m = manifest(&path);
         // the control: unregistered, the name resolves to the file
         assert_eq!(
-            resolve_wasm(&m, None, None, None).await.unwrap(),
+            resolve_wasm(&m, None, &[], None, false).await.unwrap(),
             b"the file"
         );
         // registered, the host's bytes win and the file is never read
         let b = built_in(&path, b"the host's");
         assert_eq!(
-            resolve_wasm(&m, None, Some(&b), None).await.unwrap(),
+            resolve_wasm(&m, None, &[b], None, false).await.unwrap(),
             b"the host's"
         );
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1300,9 +1329,15 @@ mod tests {
     async fn only_the_exact_name_is_built_in() {
         let b = built_in("built-in", b"the host's");
         assert_eq!(
-            resolve_wasm(&manifest("built-in"), None, Some(&b), None)
-                .await
-                .unwrap(),
+            resolve_wasm(
+                &manifest("built-in"),
+                None,
+                std::slice::from_ref(&b),
+                None,
+                false
+            )
+            .await
+            .unwrap(),
             b"the host's"
         );
         for near in [
@@ -1312,7 +1347,8 @@ mod tests {
             "built-in.wasm",
             "store://built-in",
         ] {
-            let got = resolve_wasm(&manifest(near), None, Some(&b), None).await;
+            let got =
+                resolve_wasm(&manifest(near), None, std::slice::from_ref(&b), None, false).await;
             assert!(
                 got.map(|w| w != b"the host's").unwrap_or(true),
                 "{near:?} matched"
@@ -1321,18 +1357,97 @@ mod tests {
     }
 
     #[test]
-    fn a_child_handler_keeps_the_built_in() {
+    fn a_child_handler_keeps_the_built_ins() {
         let h = RuntimeHandler::new(RuntimeHostConfig {}, None)
-            .with_built_in("built-in", Arc::new(b"wasm".to_vec()));
+            .with_built_in("one", Arc::new(b"first".to_vec()))
+            .with_built_in("two", Arc::new(b"second".to_vec()));
         let child = h.fresh();
-        let b = child.built_in.expect("fresh() keeps the built-in");
+        let got: Vec<(&str, &[u8])> = child
+            .built_in
+            .iter()
+            .map(|b| (b.name.as_str(), b.wasm.as_slice()))
+            .collect();
         assert_eq!(
-            (b.name.as_str(), b.wasm.as_slice()),
-            ("built-in", &b"wasm"[..])
+            got,
+            vec![("one", &b"first"[..]), ("two", &b"second"[..])],
+            "fresh() keeps every built-in"
         );
         assert!(RuntimeHandler::new(RuntimeHostConfig {}, None)
             .built_in
-            .is_none());
+            .is_empty());
+    }
+
+    #[test]
+    fn a_name_given_again_replaces_its_bytes() {
+        let h = RuntimeHandler::new(RuntimeHostConfig {}, None)
+            .with_built_in("one", Arc::new(b"old".to_vec()))
+            .with_built_in("two", Arc::new(b"second".to_vec()))
+            .with_built_in("one", Arc::new(b"new".to_vec()));
+        let mut got: Vec<(&str, &[u8])> = h
+            .built_in
+            .iter()
+            .map(|b| (b.name.as_str(), b.wasm.as_slice()))
+            .collect();
+        got.sort();
+        assert_eq!(got, vec![("one", &b"new"[..]), ("two", &b"second"[..])]);
+    }
+
+    #[tokio::test]
+    async fn built_in_only_serves_built_ins_and_nothing_else() {
+        let dir =
+            std::env::temp_dir().join(format!("runtime-built-in-only-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a-file");
+        std::fs::write(&file, b"the file").unwrap();
+        let all = [built_in("one", b"first")];
+        let denied = |r: Result<Vec<u8>, Value>| {
+            let e = format!("{:?}", r.expect_err("refused"));
+            assert!(
+                e.contains("permission-denied") || e.contains("PermissionDenied"),
+                "{e}"
+            );
+        };
+        assert_eq!(
+            resolve_wasm(&manifest("one"), None, &all, None, true)
+                .await
+                .unwrap(),
+            b"first"
+        );
+        // the caller's own bytes, even naming a built-in
+        denied(resolve_wasm(&manifest("one"), Some(b"mine".to_vec()), &all, None, true).await);
+        // a file that exists
+        denied(resolve_wasm(&manifest(&file.to_string_lossy()), None, &all, None, true).await);
+        // the control: not held to built-ins, both are served
+        assert_eq!(
+            resolve_wasm(&manifest("one"), Some(b"mine".to_vec()), &all, None, false)
+                .await
+                .unwrap(),
+            b"mine"
+        );
+        assert_eq!(
+            resolve_wasm(&manifest(&file.to_string_lossy()), None, &all, None, false)
+                .await
+                .unwrap(),
+            b"the file"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn each_built_in_serves_its_own_name() {
+        let all = [built_in("one", b"first"), built_in("two", b"second")];
+        assert_eq!(
+            resolve_wasm(&manifest("one"), None, &all, None, false)
+                .await
+                .unwrap(),
+            b"first"
+        );
+        assert_eq!(
+            resolve_wasm(&manifest("two"), None, &all, None, false)
+                .await
+                .unwrap(),
+            b"second"
+        );
     }
 
     #[test]
@@ -1343,6 +1458,7 @@ mod tests {
             inspect: true,
             mutate: false,
             children: false,
+            built_in_only: false,
         });
         assert!(require(&ro, false).is_ok());
         assert!(require(&ro, true).is_err());
@@ -1350,6 +1466,7 @@ mod tests {
             inspect: true,
             mutate: true,
             children: false,
+            built_in_only: false,
         });
         assert!(require(&rw, false).is_ok());
         assert!(require(&rw, true).is_ok());
