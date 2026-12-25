@@ -9,10 +9,17 @@
 //! - [`ContentStore`] — the filesystem-backed **blob store**. It's a capability
 //!   reached through the `theater:simple/store` handler, not baked into the
 //!   runtime's own paths.
+//!
+//! **Hashes.** A content ref says which hash made it: `sha256:<64 hex>`, or 40 bare hex for SHA-1
+//! (every ref before sha256, kept as it was). Each store hashes new content with one algorithm,
+//! recorded in its `hash` file on its first write: sha256 for a new store, SHA-1 for one that
+//! already holds SHA-1 content. A store reads refs of either kind. The chain's own refs
+//! (`ContentRef::from_content`) are SHA-1, unchanged.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
+use sha2::Sha256;
 use std::fs as std_fs;
 use std::future::Future;
 use std::io::Write as StdWrite;
@@ -40,17 +47,52 @@ pub fn get_theater_home() -> String {
 // outright, so each is checked before any file is touched: a ref is a hash, a store id one plain
 // name, a label a relative path of plain segments (labels nest: "a/b").
 
-/// A content ref names a file in `data/`: lowercase hex of a SHA-1 digest.
-pub fn check_content_ref(hash: &str) -> Result<()> {
-    if hash.len() == 40
-        && hash
-            .bytes()
+fn lower_hex(s: &str, len: usize) -> bool {
+    s.len() == len
+        && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+}
+
+/// The hash a store makes content refs with
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HashAlg {
+    /// 40 bare hex: every ref made before sha256, and the chain's
+    Sha1,
+    /// `sha256:<64 hex>`
+    Sha256,
+}
+
+impl HashAlg {
+    /// Its name, as a store's `hash` file holds it
+    pub fn name(self) -> &'static str {
+        match self {
+            HashAlg::Sha1 => "sha1",
+            HashAlg::Sha256 => "sha256",
+        }
+    }
+
+    /// From a `hash` file's name
+    pub fn from_name(name: &str) -> Result<Self> {
+        match name.trim() {
+            "sha1" => Ok(HashAlg::Sha1),
+            "sha256" => Ok(HashAlg::Sha256),
+            other => Err(anyhow::anyhow!("unknown hash {:?}: sha1 or sha256", other)),
+        }
+    }
+}
+
+/// A content ref names a file in `data/`: `sha256:` and 64 lowercase hex, or 40 lowercase hex
+/// (SHA-1).
+pub fn check_content_ref(hash: &str) -> Result<()> {
+    let ok = match hash.strip_prefix("sha256:") {
+        Some(hex) => lower_hex(hex, 64),
+        None => lower_hex(hash, 40),
+    };
+    if ok {
         Ok(())
     } else {
         Err(anyhow::anyhow!(
-            "invalid content ref {:?}: 40 lowercase hex digits",
+            "invalid content ref {:?}: sha256:<64 lowercase hex>, or 40 lowercase hex (sha1)",
             hash
         ))
     }
@@ -120,19 +162,39 @@ impl ContentRef {
         &self.hash
     }
 
-    /// Create a ContentRef by hashing content
+    /// Create a ContentRef by hashing content with SHA-1: the chain's refs. A store makes its own
+    /// with its algorithm (`from_content_with`)
     pub fn from_content(content: &[u8]) -> Self {
-        let mut hasher = Sha1::new();
-        hasher.update(content);
-        let hash = hasher.finalize();
-        let hash_str = hex::encode(hash);
-        Self { hash: hash_str }
+        Self::from_content_with(HashAlg::Sha1, content)
     }
 
-    /// Convert to a path for storage within a base directory. Unchecked: a ref from outside may
-    /// name any path; `checked_path` is what the store's own reads and writes use.
+    /// Create a ContentRef by hashing content with `alg`
+    pub fn from_content_with(alg: HashAlg, content: &[u8]) -> Self {
+        let hash = match alg {
+            HashAlg::Sha1 => hex::encode(Sha1::digest(content)),
+            HashAlg::Sha256 => format!("sha256:{}", hex::encode(Sha256::digest(content))),
+        };
+        Self { hash }
+    }
+
+    /// The hash that made this ref, if it is a well-formed one
+    pub fn alg(&self) -> Option<HashAlg> {
+        check_content_ref(&self.hash).ok()?;
+        Some(if self.hash.starts_with("sha256:") {
+            HashAlg::Sha256
+        } else {
+            HashAlg::Sha1
+        })
+    }
+
+    /// Convert to a path for storage within a base directory: `data/<hex>` for SHA-1 (where it
+    /// always was), `data/sha256/<hex>` for sha256. Unchecked: a ref from outside may name any
+    /// path; `checked_path` is what the store's own reads and writes use.
     pub fn to_path(&self, base_path: &Path) -> PathBuf {
-        base_path.join("data").join(&self.hash)
+        match self.hash.strip_prefix("sha256:") {
+            Some(hex) => base_path.join("data").join("sha256").join(hex),
+            None => base_path.join("data").join(&self.hash),
+        }
     }
 
     /// The path in `data/`, if this ref is a well-formed hash (`check_content_ref`)
@@ -411,9 +473,72 @@ impl ContentStore {
         }
     }
 
+    /// The hash this store makes refs with: the one its `hash` file names; else, for a store that
+    /// already holds SHA-1 content (made before the file), SHA-1; else, for a new store, sha256.
+    /// The first write records it, so a store never changes algorithm on its own.
+    pub async fn hash_alg(&self) -> Result<HashAlg> {
+        let base = self.checked_base_path()?;
+        let file = base.join("hash");
+        if let Ok(name) = fs::read_to_string(&file).await {
+            return HashAlg::from_name(&name);
+        }
+        let alg = if self.holds_sha1(&base).await {
+            HashAlg::Sha1
+        } else {
+            HashAlg::Sha256
+        };
+        fs::create_dir_all(&base)
+            .await
+            .context("Failed to create store directory")?;
+        fs::write(&file, alg.name())
+            .await
+            .context("Failed to write the store's hash file")?;
+        Ok(alg)
+    }
+
+    /// `hash_alg`, synchronously
+    pub fn hash_alg_sync(&self) -> Result<HashAlg> {
+        let base = self.checked_base_path()?;
+        let file = base.join("hash");
+        if let Ok(name) = std_fs::read_to_string(&file) {
+            return HashAlg::from_name(&name);
+        }
+        let sha1 = std_fs::read_dir(base.join("data"))
+            .map(|entries| {
+                entries.flatten().any(|e| {
+                    e.file_type().map(|t| t.is_file()).unwrap_or(false)
+                        && e.file_name().to_str().is_some_and(|n| lower_hex(n, 40))
+                })
+            })
+            .unwrap_or(false);
+        let alg = if sha1 { HashAlg::Sha1 } else { HashAlg::Sha256 };
+        std_fs::create_dir_all(&base).context("Failed to create store directory")?;
+        std_fs::write(&file, alg.name()).context("Failed to write the store's hash file")?;
+        Ok(alg)
+    }
+
+    /// Whether `data/` holds any SHA-1 content (a store from before the `hash` file)
+    async fn holds_sha1(&self, base: &Path) -> bool {
+        let Ok(mut entries) = fs::read_dir(base.join("data")).await else {
+            return false;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let is_file = entry
+                .file_type()
+                .await
+                .map(|t| t.is_file())
+                .unwrap_or(false);
+            if is_file && entry.file_name().to_str().is_some_and(|n| lower_hex(n, 40)) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Store content and return its ContentRef
     pub async fn store(&self, content: Vec<u8>) -> ContentRef {
-        let content_ref = ContentRef::from_content(&content);
+        let alg = self.hash_alg().await.unwrap_or(HashAlg::Sha256);
+        let content_ref = ContentRef::from_content_with(alg, &content);
         if let Ok(base) = self.checked_base_path() {
             let _ = content_ref.store_content(&base, &content).await;
         }
@@ -422,7 +547,7 @@ impl ContentStore {
 
     /// Store content synchronously and return its ContentRef
     pub fn store_sync(&self, content: Vec<u8>) -> Result<ContentRef> {
-        let content_ref = ContentRef::from_content(&content);
+        let content_ref = ContentRef::from_content_with(self.hash_alg_sync()?, &content);
         content_ref.store_content_sync(&self.checked_base_path()?, &content)?;
         Ok(content_ref)
     }
@@ -461,7 +586,7 @@ impl ContentStore {
         label: &Label,
         content: Vec<u8>,
     ) -> Result<ContentRef> {
-        let content_ref = ContentRef::from_content(&content);
+        let content_ref = ContentRef::from_content_with(self.hash_alg().await?, &content);
 
         // Store the content
         content_ref
@@ -512,7 +637,7 @@ impl ContentStore {
     }
 
     pub async fn store_at_label(&self, label: &Label, content: Vec<u8>) -> Result<ContentRef> {
-        let content_ref = ContentRef::from_content(&content);
+        let content_ref = ContentRef::from_content_with(self.hash_alg().await?, &content);
 
         // Store the content
         content_ref
@@ -629,14 +754,29 @@ impl ContentStore {
             .await
             .context("Failed to read data directory")?;
 
+        // SHA-1 content in data/ itself, sha256 in data/sha256/
         let mut refs = Vec::new();
         while let Some(entry) = entries.next_entry().await? {
             if let Ok(file_type) = entry.file_type().await {
                 if file_type.is_file() {
                     if let Some(name) = entry.file_name().to_str() {
-                        if check_content_ref(name).is_ok() {
+                        if lower_hex(name, 40) {
                             refs.push(ContentRef::new(name.to_string()));
                         }
+                    }
+                }
+            }
+        }
+        if let Ok(mut entries) = fs::read_dir(data_dir.join("sha256")).await {
+            while let Some(entry) = entries.next_entry().await? {
+                let is_file = entry
+                    .file_type()
+                    .await
+                    .map(|t| t.is_file())
+                    .unwrap_or(false);
+                if let Some(name) = entry.file_name().to_str() {
+                    if is_file && lower_hex(name, 64) {
+                        refs.push(ContentRef::new(format!("sha256:{}", name)));
                     }
                 }
             }

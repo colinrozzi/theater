@@ -3584,6 +3584,7 @@ dependencies = [
  "hex",
  "serde",
  "sha1",
+ "sha2",
  "tokio",
  "tracing",
  "uuid",

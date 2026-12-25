@@ -8,7 +8,7 @@ The Store Handler provides content-addressed storage capabilities to WebAssembly
 
 ## Features
 
-- **Content-Addressed Storage**: All content is stored using SHA1 hashing for integrity
+- **Content-Addressed Storage**: content refs name their hash: `sha256:<hex>` in a new store, bare SHA-1 hex in one that already held SHA-1 content (theater-store, "Hashes")
 - **Label Management**: Organize content with human-readable labels
 - **Full Auditability**: All operations are recorded in the event chain
 - **Permission Control**: Configurable permissions for store access
