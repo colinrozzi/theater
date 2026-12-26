@@ -11,6 +11,7 @@ theater-native.workspace = true
 theater-handler-message-server.workspace = true
 theater-handler-runtime.workspace = true
 theater-handler-self.workspace = true
+theater-handler-random.workspace = true
 theater-handler-lifecycle.workspace = true
 theater-handler-store.workspace = true
 theater-handler-tcp.workspace = true
@@ -35,3 +36,4 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 # Link fixture members + bundled allocator into self-contained composites in-test.
 packr.workspace = true
+packr-core.workspace = true
