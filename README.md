@@ -2,6 +2,8 @@
 
 A WebAssembly actor runtime for reproducible, isolated, and observable programs.
 
+**[PRINCIPLES.md](PRINCIPLES.md)** holds the decisions that shape this project, with the reason for each. Read it before changing how things work.
+
 Theater runs WebAssembly components as actors with complete traceability - every interaction crossing the sandbox boundary is captured in an event chain. This enables debugging, replay, and verification of program execution.
 
 ## Key Features
