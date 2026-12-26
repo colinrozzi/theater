@@ -26,7 +26,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use packr_core::backend::WasmInstance;
+use packr_core::backend::{EngineError, WasmInstance};
+use packr_core::CallError;
 use packr_wasmtime::WasmtimeEngine;
 
 use crate::actor::store::ActorStore;
@@ -334,7 +335,24 @@ pub struct PackInstance {
     /// [`CachingPackRuntime`] keeps it cached while the actor runs and can
     /// drop it once the actor stops.
     pub module: Option<Arc<CachedModule>>,
+    /// Why the guest trapped, once it has. A trap can come halfway through a
+    /// handler, with the guest's state half-written, so nothing runs in the
+    /// instance after one: every call into it is refused with [`Trapped`].
+    trapped: Option<String>,
 }
+
+/// The guest trapped, during this call or an earlier one (as opposed to
+/// answering err, [`GuestErr`]). Its instance never runs again.
+#[derive(Debug, Clone)]
+pub struct Trapped(pub String);
+
+impl std::fmt::Display for Trapped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Trapped {}
 
 impl PackInstance {
     /// Wrap a freshly instantiated engine instance for Theater use.
@@ -351,6 +369,33 @@ impl PackInstance {
             wasm_bytes,
             usage: Arc::default(),
             module: None,
+            trapped: None,
+        }
+    }
+
+    /// Why the guest trapped, if it has.
+    pub fn trapped(&self) -> Option<&str> {
+        self.trapped.as_deref()
+    }
+
+    /// Every call into the guest goes through here: refused if it has trapped,
+    /// given `ticks` of time, and remembered as trapped if it traps.
+    async fn call_guest(&mut self, function: &str, input: &Value, ticks: u64) -> Result<Value> {
+        if let Some(why) = &self.trapped {
+            return Err(Trapped(why.clone()).into());
+        }
+        self.instance.set_deadline(ticks);
+        match packr_core::call_with_value(&mut self.instance, function, input).await {
+            Ok(value) => Ok(value),
+            Err(CallError::Engine(e @ EngineError::Call { .. })) => {
+                let why = e.to_string();
+                self.trapped = Some(why.clone());
+                Err(Trapped(why).into())
+            }
+            // The guest ran and refused the input (its arguments don't decode, or
+            // a contract isn't met): an answer, not a trap.
+            Err(e @ CallError::Guest { .. }) => Err(GuestErr(e.to_string()).into()),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -391,6 +436,9 @@ impl PackInstance {
 
         if !self.instance.has_export("__pack_types") {
             return Err(MetadataError::NotFound);
+        }
+        if let Some(why) = &self.trapped {
+            return Err(MetadataError::CallFailed(why.clone()));
         }
 
         let results = self
@@ -502,7 +550,6 @@ impl PackInstance {
         } else {
             DEFAULT_EPOCH_DEADLINE_TICKS
         };
-        self.instance.set_deadline(epoch_ticks);
 
         // Diagnostic: capture the EXACT encoded actor.init input (the
         // Tuple[..params] the guest's composite_abi decoder receives) so a
@@ -517,7 +564,8 @@ impl PackInstance {
             );
         }
 
-        let output = packr_core::call_with_value(&mut self.instance, function_name, &input)
+        let output = self
+            .call_guest(function_name, &input, epoch_ticks)
             .await
             .with_context(|| {
                 format!(
@@ -531,7 +579,7 @@ impl PackInstance {
 
     /// Call a simple function that takes and returns a Value directly.
     pub async fn call_value(&mut self, function_name: &str, input: &Value) -> Result<Value> {
-        packr_core::call_with_value(&mut self.instance, function_name, input)
+        self.call_guest(function_name, input, DEFAULT_EPOCH_DEADLINE_TICKS)
             .await
             .with_context(|| format!("Failed to call function '{}'", function_name))
     }

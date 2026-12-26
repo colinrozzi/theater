@@ -1,0 +1,6 @@
+name = "trap-test"
+version = "0.1.0"
+package = "target/wasm32-unknown-unknown/release/trap_test_actor.wasm"
+
+[[handler]]
+type = "random"

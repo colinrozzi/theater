@@ -107,8 +107,20 @@ An export call ends in one of three outcomes (0279, colin 2026-12-03):
   force-stops the actor with `Panicked { <why> }`. Its graceful shutdown
   handlers do not run. The call that ran `panic` still returns its answer
   first (test `panic_stops_the_actor`).
+- **A trapped actor never runs again** (t-16fae9b3fdd8, colin 2026-12-25). A trap
+  can come halfway through a handler, with the actor's state half-written. So
+  the instance refuses every call from then on (`PackInstance::trapped`), and
+  the actor's phase is `Failed`, which only shutting down follows. Until it is
+  gone, `Resume`, `get-state` and every call queued behind the trap answer
+  `ActorError::Panicked(<why>)`. Init answering err ends in `Failed` too. A
+  supervisor starts it again from init (§2.4). Running out of time is a trap:
+  a call has 300 s, and init has 60 s. There is no fuel. A trap in `get-state`
+  counts too. (Tests: `theater-tests/tests/trap_is_terminal_test.rs`.)
 - A call to an export the actor doesn't have answers `FunctionNotFound` and
   leaves it running (0278).
+- Arguments the export can't read (a wrong type, a contract not met) are
+  answered as `ActorError::Returned`, and the actor keeps running. Before
+  t-16fae9b3fdd8 they stopped it, so any caller could stop any actor.
 
 ### 2.2 Who hears about it
 
