@@ -41,6 +41,7 @@ pub mod executor;
 pub mod handler;
 pub mod interceptor;
 pub mod pack_bridge;
+pub mod post_mortem;
 
 pub mod id;
 pub mod logging;
@@ -68,6 +69,7 @@ pub use config::actor_manifest::{
 };
 pub use errors::{SpawnError, TheaterRuntimeError};
 pub use id::TheaterId;
+pub use post_mortem::PostMortem;
 pub use replay::{HostFunctionCall, ReplayHandler, ReplayState};
 pub use shutdown::{ShutdownController, ShutdownReceiver, ShutdownSignal, ShutdownType};
 pub use store::{ContentRef, ContentStore, Label};

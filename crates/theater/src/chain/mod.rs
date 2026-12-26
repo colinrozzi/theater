@@ -4,7 +4,8 @@
 //! per-actor head-hash that keeps successive events cryptographically linked.
 //!
 //! Events are **not retained** by the runtime: each `ChainEvent` is hashed,
-//! broadcast to subscribers, used to update the actor's head hash, and dropped.
+//! broadcast to subscribers, used to update the actor's head hash, and dropped,
+//! but for the last few, kept in case the actor panics ([`StateChain::recent`]).
 //! Anything that wants a durable record (replay, audit, debug tail) must
 //! subscribe via [`StateChain::subscribe`] or [`StateChain::add_subscriber`]
 //! and persist on its own.
@@ -28,6 +29,7 @@
 //! never pressured by event traffic. This is the structural fix for the
 //! 2026-06-05 sentinel cutover wedge — see project notes.
 
+use std::collections::VecDeque;
 use std::fmt;
 
 use tokio::sync::mpsc::Sender;
@@ -75,7 +77,17 @@ pub struct StateChain {
     /// receives `(actor_id, event)` tuples. Emission awaits each sender;
     /// closed senders are evicted on next emission.
     subscribers: Vec<Sender<(TheaterId, ChainEvent)>>,
+    /// The last events, oldest first (see [`Self::recent`]).
+    recent: VecDeque<ChainEvent>,
+    /// The size of their data together.
+    recent_bytes: usize,
 }
+
+/// The most events [`StateChain::recent`] keeps, and the most data in them.
+/// The last two are kept whatever their size: at a trap, the failed call's
+/// error and the terminal event.
+const RECENT_EVENTS: usize = 64;
+const RECENT_BYTES: usize = 256 * 1024;
 
 impl fmt::Debug for StateChain {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -94,6 +106,26 @@ impl StateChain {
             current_hash: None,
             actor_id,
             subscribers: Vec::new(),
+            recent: VecDeque::new(),
+            recent_bytes: 0,
+        }
+    }
+
+    /// The end of the chain, oldest first: kept for the actor's post-mortem,
+    /// should it need one ([`crate::PostMortem`]).
+    pub fn recent(&self) -> Vec<ChainEvent> {
+        self.recent.iter().cloned().collect()
+    }
+
+    fn remember(&mut self, event: ChainEvent) {
+        self.recent_bytes += event.data.len();
+        self.recent.push_back(event);
+        while self.recent.len() > RECENT_EVENTS
+            || (self.recent.len() > 2 && self.recent_bytes > RECENT_BYTES)
+        {
+            if let Some(old) = self.recent.pop_front() {
+                self.recent_bytes -= old.data.len();
+            }
         }
     }
 
@@ -136,6 +168,7 @@ impl StateChain {
         event.hash = hash_bytes.clone();
 
         self.current_hash = Some(event.hash.clone());
+        self.remember(event.clone());
 
         // Dispatch to subscribers with back-pressure. Track closed senders
         // for eviction after the loop (can't mutate self.subscribers while

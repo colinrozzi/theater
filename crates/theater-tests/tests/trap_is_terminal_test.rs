@@ -20,7 +20,7 @@ use theater::config::inheritance::{HandlerInheritance, HandlerPermissionPolicy};
 use theater::events::lifecycle::{ActorLifecycleEvent, TerminationCause};
 use theater::events::{decode_chain_event_payload, ChainEventPayload};
 use theater::handler::HandlerRegistry;
-use theater::messages::{default_init_state, TheaterCommand};
+use theater::messages::{default_init_state, ActorStatus, TheaterCommand};
 use theater::pack_bridge::{
     plain_host_fn, CachingPackRuntime, HostImports, PackInstance, Trapped, Value,
 };
@@ -86,6 +86,8 @@ async fn call(handle: &ActorHandle, function: &str) -> Result<Value, ActorError>
 }
 
 struct Actor {
+    id: TheaterId,
+    commands: mpsc::UnboundedSender<TheaterCommand>,
     handle: ActorHandle,
     events: mpsc::Receiver<(TheaterId, ChainEvent)>,
 }
@@ -108,29 +110,46 @@ async fn runtime() -> Actor {
         .run()
         .await
     });
+    // A runtime exits with its last actor, so another keeps it up.
+    spawn(&theater_tx, None).await;
     let (event_tx, events) = mpsc::channel(1024);
+    let id = spawn(&theater_tx, Some(event_tx)).await;
+    Actor {
+        id,
+        handle: handle(&theater_tx, id).await,
+        commands: theater_tx,
+        events,
+    }
+}
+
+async fn spawn(
+    commands: &mpsc::UnboundedSender<TheaterCommand>,
+    subscription_tx: Option<mpsc::Sender<(TheaterId, ChainEvent)>>,
+) -> TheaterId {
     let (tx, rx) = oneshot::channel();
-    theater_tx
+    commands
         .send(TheaterCommand::SpawnActor {
             wasm_bytes: wasm(),
             name: Some("trap-test".to_string()),
             manifest: Some(manifest()),
             init_state: default_init_state(),
             response_tx: tx,
-            subscription_tx: Some(event_tx),
+            subscription_tx,
             parent_id: None,
         })
         .expect("send SpawnActor");
-    let id = rx.await.expect("spawn channel").expect("spawn");
+    rx.await.expect("spawn channel").expect("spawn")
+}
+
+async fn handle(commands: &mpsc::UnboundedSender<TheaterCommand>, id: TheaterId) -> ActorHandle {
     let (tx, rx) = oneshot::channel();
-    theater_tx
+    commands
         .send(TheaterCommand::GetActorHandle {
             actor_id: id,
             response_tx: tx,
         })
         .expect("send GetActorHandle");
-    let handle = rx.await.expect("handle channel").expect("handle");
-    Actor { handle, events }
+    rx.await.expect("handle channel").expect("handle")
 }
 
 struct Alone {
@@ -208,10 +227,8 @@ impl Alone {
 
     /// Whether the actor reported its failure to the runtime, which ends it.
     fn reported_failure(&mut self) -> bool {
-        matches!(
-            self.reports.try_recv(),
-            Ok(TheaterCommand::ActorError { .. })
-        )
+        std::iter::from_fn(|| self.reports.try_recv().ok())
+            .any(|report| matches!(report, TheaterCommand::ActorError { .. }))
     }
 }
 
@@ -428,6 +445,64 @@ async fn a_trapped_instance_runs_nothing() {
             "{function} ran after a trap: {refused:?}"
         );
     }
+}
+
+/// What a trapped actor leaves can be looked at after it is gone: why it died,
+/// the end of its chain, and its memory, half-written as the trap left it. A
+/// new one starts from init, with none of that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trapped_actor_leaves_a_post_mortem() {
+    let mut actor = runtime().await;
+    for _ in 0..77 {
+        call(&actor.handle, "bump").await.expect("bump");
+    }
+    assert!(call(&actor.handle, TRAPS[0]).await.is_err());
+    timeout(SOON, async { while actor.events.recv().await.is_some() {} })
+        .await
+        .expect("the actor's teardown hangs");
+
+    let (response_tx, rx) = oneshot::channel();
+    actor
+        .commands
+        .send(TheaterCommand::GetPostMortem {
+            actor_id: actor.id,
+            response_tx,
+        })
+        .expect("send GetPostMortem");
+    let dead = rx.await.expect("channel").expect("a post-mortem");
+    assert_eq!((dead.actor_id, dead.name.as_str()), (actor.id, "trap-test"));
+    assert!(
+        matches!(&dead.cause, TerminationCause::Panicked { error } if error.contains(TRAPS[0])),
+        "{:?}",
+        dead.cause
+    );
+
+    // 78 calls of two events each came before, so this is only the end of it.
+    assert_eq!(dead.events.len(), 64);
+    for pair in dead.events.windows(2) {
+        assert_eq!(pair[1].parent_hash.as_ref(), Some(&pair[0].hash));
+    }
+    assert_eq!(dead.events[63].event_type, "terminated");
+
+    // The pair in the actor's state, one half raised and the other not.
+    let half_written = [78u32.to_le_bytes(), 77u32.to_le_bytes()].concat();
+    let memory = dead.memory.expect("its memory");
+    assert!(memory.windows(8).any(|bytes| bytes == half_written));
+
+    let (response_tx, rx) = oneshot::channel();
+    actor
+        .commands
+        .send(TheaterCommand::GetActorStatus {
+            actor_id: actor.id,
+            response_tx,
+        })
+        .expect("send GetActorStatus");
+    let status = rx.await.expect("channel").expect("status");
+    assert_eq!(status, ActorStatus::Stopping(dead.cause));
+
+    let again = spawn(&actor.commands, None).await;
+    let again = handle(&actor.commands, again).await;
+    assert_eq!(call(&again, "bump").await, Ok(Value::U32(1001)));
 }
 
 /// Running out of time is a trap. Theater gives a call 300 s (there is no

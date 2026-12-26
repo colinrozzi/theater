@@ -17,6 +17,7 @@ use crate::messages::{
 };
 use crate::messages::{ChannelId, ChannelParticipant};
 use crate::pack_bridge::{CachingPackRuntime, MetadataWithHashes, Value};
+use crate::post_mortem::{PostMortem, PostMortems};
 use crate::replay::ReplayHandler;
 use crate::shutdown::{ShutdownController, ShutdownType};
 use crate::utils::ResourceCache;
@@ -159,6 +160,8 @@ pub struct TheaterRuntime<E: crate::executor::Spawn> {
     /// observers (CLI log streaming, embedded debug consoles) that
     /// multiplex events from many actors and need to attribute them.
     global_subscribers: Vec<Sender<(TheaterId, ChainEvent)>>,
+    /// The last few actors that panicked (for `GetPostMortem`).
+    post_mortems: PostMortems,
 }
 
 /// # ActorProcess
@@ -213,6 +216,8 @@ pub struct ActorProcess<E: crate::executor::Spawn> {
     /// What the actor uses, written by its runtime after each call and read
     /// here for `GetActorUsage` (see [`crate::actor::usage`]).
     pub usage: Arc<crate::actor::usage::UsageCounters>,
+    /// Its memory, once it has trapped, on its way to its post-mortem.
+    pub memory: Option<Vec<u8>>,
 }
 
 /// What [`TheaterRuntime::create_handler_registry_for_manifest`] builds for
@@ -281,6 +286,7 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
             executor,
             handler_registry,
             global_subscribers: Vec::new(),
+            post_mortems: PostMortems::default(),
         })
     }
 
@@ -526,6 +532,17 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
                         error!("Failed to handle actor error event: {}", e);
                     }
                 }
+                TheaterCommand::ActorMemory { actor_id, memory } => {
+                    if let Some(proc) = self.actors.get_mut(&actor_id) {
+                        proc.memory = Some(memory);
+                    }
+                }
+                TheaterCommand::GetPostMortem {
+                    actor_id,
+                    response_tx,
+                } => {
+                    let _ = response_tx.send(self.post_mortems.get(&actor_id).cloned());
+                }
                 TheaterCommand::ActorRuntimeError { error } => {
                     error!("Theater runtime error: {}", error);
                 }
@@ -570,6 +587,10 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
                         .actors
                         .get(&actor_id)
                         .map(|proc| proc.status.clone())
+                        .or_else(|| {
+                            let dead = self.post_mortems.get(&actor_id)?;
+                            Some(ActorStatus::Stopping(dead.cause.clone()))
+                        })
                         .unwrap_or(ActorStatus::Stopping(
                             crate::events::lifecycle::TerminationCause::Stopped,
                         ));
@@ -1060,6 +1081,7 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
             handlers: handler_names,
             child_handlers,
             usage,
+            memory: None,
         };
 
         self.register_actor(process);
@@ -1190,7 +1212,7 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
     ) -> Option<oneshot::Receiver<Result<(), ActorError>>> {
         // Guard + record the cause + take the control channel (scoped so the
         // `&mut self.actors` borrow ends before we touch `self.chains`).
-        let control_tx = {
+        let (control_tx, name, memory) = {
             let proc = match self.actors.get_mut(&actor_id) {
                 Some(p) => p,
                 None => return None,
@@ -1199,22 +1221,39 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
                 return None; // already stopping
             }
             proc.status = ActorStatus::Stopping(cause.clone());
-            proc.control_tx.clone()
+            (
+                proc.control_tx.clone(),
+                proc.name.clone(),
+                proc.memory.take(),
+            )
         };
 
         // Emit the terminal event to the actor's chain (still present until
         // ActorShutdownComplete). This is what monitors + the cascade key on.
         if let Some(chain) = self.chains.get(&actor_id) {
+            let mut chain = chain.write().await;
             let _ = chain
-                .write()
-                .await
                 .add_typed_event(crate::events::ChainEventData {
                     event_type: "terminated".to_string(),
                     data: crate::events::ChainEventPayload::Lifecycle(
-                        crate::events::lifecycle::ActorLifecycleEvent::Terminated { cause },
+                        crate::events::lifecycle::ActorLifecycleEvent::Terminated {
+                            cause: cause.clone(),
+                        },
                     ),
                 })
                 .await;
+            if matches!(
+                cause,
+                crate::events::lifecycle::TerminationCause::Panicked { .. }
+            ) {
+                self.post_mortems.keep(PostMortem {
+                    actor_id,
+                    name,
+                    cause,
+                    events: chain.recent(),
+                    memory,
+                });
+            }
         }
 
         // Signal the actor task. `Terminate` for a force-kill (abort loops),

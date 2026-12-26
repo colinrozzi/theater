@@ -404,6 +404,14 @@ impl PackInstance {
         self.instance.memory_size()
     }
 
+    /// A copy of the guest's linear memory. Reads it from outside: no guest
+    /// code runs.
+    pub fn memory(&self) -> Result<Vec<u8>> {
+        let mut bytes = vec![0; self.memory_size()];
+        self.instance.read_memory(0, &mut bytes)?;
+        Ok(bytes)
+    }
+
     /// Get the actor ID from the store.
     pub fn id(&self) -> TheaterId {
         self.actor_store.id

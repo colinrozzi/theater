@@ -118,6 +118,13 @@ An export call ends in one of three outcomes (0279, colin 2026-12-03):
   counts too. (Tests: `theater-tests/tests/trap_is_terminal_test.rs`.)
 - A call to an export the actor doesn't have answers `FunctionNotFound` and
   leaves it running (0278).
+- **What it leaves is kept.** The runtime remembers the last 8 actors that
+  panicked, with at most 64 MiB of memory together (the newest is kept whole
+  whatever its size). `TheaterCommand::GetPostMortem` gives the cause, the
+  last events of its chain (up to 64, or 256 KiB) and its linear memory as the
+  trap left it (`theater/src/post_mortem.rs`). `GetActorStatus` gives the cause
+  too, where it used to say `Stopped` once the actor was gone. It is all in
+  memory, so it goes when the runtime does. Wasm globals aren't in it.
 - Arguments the export can't read (a wrong type, a contract not met) are
   answered as `ActorError::Returned`, and the actor keeps running. Before
   t-16fae9b3fdd8 they stopped it, so any caller could stop any actor.
@@ -153,8 +160,8 @@ from its original init value.
 
 Every actor has an event chain: export calls, host calls, lifecycle events.
 **The runtime does not keep the events.** Each one is hashed, sent to
-subscribers, and dropped; only the head hash is kept
-(`theater/src/chain/mod.rs:6-10`). Anything that needs a record must
+subscribers, and dropped; only the head hash is kept, and the last few events
+in case the actor panics (§2.1; `theater/src/chain/mod.rs:6-11`). Anything that needs a record must
 subscribe and store it.
 
 **Host calls are recorded generically.** A handler doesn't record its own

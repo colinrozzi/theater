@@ -1009,7 +1009,6 @@ impl ActorRuntime {
                         return;
                     }
                 };
-                let id = actor_instance.id();
                 match Self::execute_call_pack(actor_instance, &name, params, theater_tx).await {
                     Ok(result) => {
                         if let Err(e) = response_tx.send(Ok(result)) {
@@ -1037,7 +1036,12 @@ impl ActorRuntime {
                             error!("Operation '{}' failed with error: {}", name, actor_error);
                             // Before the caller hears, so nobody who has heard can
                             // find the actor still running.
-                            Self::fail(&actor_phase_manager, theater_tx, id, &actor_error);
+                            Self::fail(
+                                &actor_phase_manager,
+                                theater_tx,
+                                actor_instance,
+                                &actor_error,
+                            );
                         }
                         if let Err(e) = response_tx.send(Err(actor_error)) {
                             error!("Failed to send '{}''s error to its caller: {:?}", name, e);
@@ -1054,10 +1058,20 @@ impl ActorRuntime {
     fn fail(
         actor_phase_manager: &ActorPhaseManager,
         theater_tx: &UnboundedSender<TheaterCommand>,
-        id: TheaterId,
+        instance: &PackInstance,
         error: &ActorError,
     ) {
         actor_phase_manager.fail(error.to_string());
+        let id = instance.id();
+        match instance.memory() {
+            Ok(memory) => {
+                let _ = theater_tx.send(TheaterCommand::ActorMemory {
+                    actor_id: id,
+                    memory,
+                });
+            }
+            Err(e) => warn!("No memory kept of {}: {:#}", id, e),
+        }
         let _ = theater_tx.send(TheaterCommand::ActorError {
             actor_id: id,
             error: error.clone(),
@@ -1123,7 +1137,7 @@ impl ActorRuntime {
                                             Self::fail(
                                                 &actor_phase_manager,
                                                 &theater_tx,
-                                                instance.id(),
+                                                instance,
                                                 &error,
                                             );
                                             let _ = response_tx.send(Err(error));

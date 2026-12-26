@@ -329,6 +329,25 @@ pub enum TheaterCommand {
         response_tx: oneshot::Sender<Option<ActorGrants>>,
     },
 
+    /// # A trapped actor's memory
+    ///
+    /// Sent by the actor's task just before its `ActorError`, for the
+    /// [`PostMortem`](crate::PostMortem) the runtime then keeps.
+    ActorMemory {
+        actor_id: TheaterId,
+        memory: Vec<u8>,
+    },
+
+    /// # Get what a dead actor left
+    ///
+    /// Why it died, the end of its chain and its memory
+    /// ([`PostMortem`](crate::PostMortem)). `None` for an actor that didn't
+    /// panic, or did so too long ago: the runtime keeps only the last few.
+    GetPostMortem {
+        actor_id: TheaterId,
+        response_tx: oneshot::Sender<Option<crate::PostMortem>>,
+    },
+
     /// # Restart an actor
     ///
     /// # Get actor state
@@ -507,6 +526,12 @@ impl TheaterCommand {
             }
             TheaterCommand::GetActorStatus { actor_id, .. } => {
                 format!("GetActorStatus: {:?}", actor_id)
+            }
+            TheaterCommand::ActorMemory { actor_id, memory } => {
+                format!("ActorMemory: {:?} ({} bytes)", actor_id, memory.len())
+            }
+            TheaterCommand::GetPostMortem { actor_id, .. } => {
+                format!("GetPostMortem: {:?}", actor_id)
             }
             TheaterCommand::GetActorState { actor_id, .. } => {
                 format!("GetActorState: {:?}", actor_id)
