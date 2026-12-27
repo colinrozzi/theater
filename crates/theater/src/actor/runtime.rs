@@ -350,6 +350,7 @@ impl ActorRuntime {
         handler_ctx.actor_id = Some(id);
         handler_ctx.parent_id = handler_registry.parent_id();
         handler_ctx.theater_tx = Some(theater_tx.clone());
+        handler_ctx.waits = handler_registry.waits().clone();
 
         // Build the actor's host-import registry by letting each handler register
         // its host functions. Runs synchronously (no engine involvement yet);

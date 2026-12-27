@@ -30,17 +30,22 @@ per-actor task takes messages from the mailbox in order and calls the
 actor's export. That call then goes through the actor's operation queue (also
 100, rt:825), and the actor runs one operation at a time.
 
-The router delivers with `mailbox.send(msg).await` (ms:281). So **when one
-actor's mailbox is full, the router waits, and no other actor gets messages
-until that mailbox has room.** This is backpressure, not loss. It is a known,
-deliberately deferred issue.
+The router never waits (`MessageRouter::deliver` in ms, 2026-12-27). A message
+for a full mailbox takes its place in that mailbox's queue, and its sender waits
+until it is in. This is backpressure, not loss, and it holds up only the actors
+that send to that mailbox. Before, the router itself waited, and nobody got
+messages until the mailbox had room.
 
 ### 1.2 `send` (one-way)
 
-- The sender gets `Ok` once the message is **in the target's mailbox**
-  (ms:277-282). It does not mean the handler ran or succeeded.
-- The sender gets `Err("Actor not found")` only when the target has no
-  mailbox: it never registered, or it stopped (ms:285).
+- The sender gets `Ok` once the message is **in the target's mailbox**. It does
+  not mean the handler ran or succeeded.
+- The sender gets `Err("Actor not found")` when the target has no mailbox: it
+  never registered, or it stopped. If it stops while the sender waits for room,
+  that is `Err("Actor stopped")`.
+- The sender gets `Err("mailbox full: … deadlock: …")` when the mailbox is full
+  and the target is itself waiting on the sender, so there will never be room
+  (§1.5). The message was not delivered.
 - If the target's handler fails, the receiver logs it (ms:888). The sender is
   not told. A `handle-send` that returns err is recorded in the target's chain
   (a `WasmError` event) and the target keeps running (0279).
@@ -63,19 +68,47 @@ deliberately deferred issue.
   (ms:1016, ms:1044) look the id up in `outstanding_requests`, but nothing
   inserts into that map: `process_actor_message` takes it as
   `_outstanding_requests` and never uses it (ms:540).
+- A request to an actor that is waiting on the requester answers
+  `Err("deadlock: …")` (§1.5).
 - There is no timeout of its own. The only bound is the 3000 s operation
   timeout on the export call (`theater/src/actor/types.rs:16`).
 
 ### 1.4 Channels
 
-- **Open:** the router sends the open to the target and then **waits for the
-  target's `handle-channel-open` answer inside the router task** (ms:325). For
-  that time, message delivery stops for everyone (§1.1).
-- **Message:** `Ok` means "in the other side's mailbox" (ms:394), as for
-  `send`. Order is first-in, first-out. A failed handler is logged only.
-- **Close:** best effort; the notice to the other side ignores send errors
-  (ms:416-443).
+- **Open:** the opener waits for the target's `handle-channel-open` answer. The
+  target can send, on this channel too, before it answers. (Before 2026-12-27
+  the router waited for the answer, so a target that sent anything from
+  `handle-channel-open` hung.) An open to an actor that is waiting on the opener
+  answers `Err`, as for a request.
+- **Message:** `Ok` means "in the other side's mailbox", as for `send`, and a
+  full one can answer `Err` in the same way. Order is first-in, first-out. A failed handler is logged only.
+- **Close:** the channel is closed whatever the answer. An `Err` says that the
+  other side didn't get the notice.
 - Nothing is persisted or retried.
+
+### 1.5 Waits that can never end
+
+An actor runs one call at a time. While a host function has it waiting on
+another actor, it takes nothing from its mailbox. So actors that wait on each
+other in a cycle would wait forever. The wait that would close such a cycle is
+an error instead, naming the cycle, and the actor carries on (t-0bc629, Colin
+2026-12-27; `theater/src/actor/waits.rs`; tests in
+`theater-tests/tests/wait_cycle_test.rs`).
+
+- **What counts as a wait:** a `send`, `send-on-channel` or `close-channel` to a
+  full mailbox; a `request` or an `open-channel` until its answer; an rpc `call`.
+  A cycle can go through any number of actors, or be an actor and itself.
+- **A full mailbox alone is not an error.** If its actor isn't waiting on the
+  sender, the sender waits, however long that takes.
+- **An rpc `call` is never refused,** as its timeout (30 s by default) ends it.
+  But a wait on an actor that is inside a `call` to the waiter *is* refused,
+  without waiting for that timeout.
+- A cycle has to last 100 ms to be refused, so a refusal takes that long. An
+  actor that has been answered is still recorded as waiting until its task next
+  runs, which can look like a cycle for a moment.
+- Messages sent before the one that was refused were delivered. What to do with
+  the rest is the sender's to decide: sending again in the same call answers the
+  same, since the target can't move until that call returns.
 
 ## 2. Death
 
@@ -238,8 +271,9 @@ responsive and drop the excess. Tests: `self_monitor_is_an_error`,
   `c1941b60`, 2026-11-03). The lifecycle handler's channel no longer fills
   (its drainer, §3.3), so this is down to other subscribers: host-side ones
   such as a global subscription.
-- A full mailbox or a slow channel accept stalls the router for everyone
-  (§1.1, §1.4).
+- A parent that waits for a child in `runtime.spawn` or `spawn-and-wait` is not
+  recorded as waiting on it (§1.5). So a child whose `init` makes a request to
+  its parent, or fills its parent's mailbox, still hangs with it.
 - Deferred request replies don't work (§1.3).
 
 ## 5. Keeping this page true

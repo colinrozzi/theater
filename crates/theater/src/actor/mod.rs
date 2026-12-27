@@ -12,6 +12,7 @@ pub mod runtime;
 pub mod store;
 pub mod types;
 pub mod usage;
+pub mod waits;
 
 // Public re-exports
 pub use handle::ActorHandle;

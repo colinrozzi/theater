@@ -1,0 +1,9 @@
+name = "wait-test"
+version = "0.1.0"
+package = "target/wasm32-unknown-unknown/release/wait_test_actor.wasm"
+
+[[handler]]
+type = "message-server"
+
+[[handler]]
+type = "rpc"

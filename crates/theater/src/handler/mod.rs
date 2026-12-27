@@ -1,4 +1,5 @@
 use crate::actor::handle::ActorHandle;
+use crate::actor::waits::Waits;
 use crate::chain::ChainEvent;
 use crate::config::actor_manifest::HandlerConfig;
 use crate::id::TheaterId;
@@ -38,6 +39,9 @@ pub struct HandlerContext {
     pub theater_tx: Option<mpsc::UnboundedSender<crate::messages::TheaterCommand>>,
     /// Shutdown controller - handlers can subscribe to get shutdown signals
     pub shutdown_controller: Option<ShutdownController>,
+    /// The waits between this runtime's actors. A host function that has its
+    /// actor wait on another one records it here.
+    pub waits: Waits,
 }
 
 impl Default for HandlerContext {
@@ -54,6 +58,7 @@ impl HandlerContext {
             parent_id: None,
             theater_tx: None,
             shutdown_controller: None,
+            waits: Waits::default(),
         }
     }
 
@@ -65,6 +70,7 @@ impl HandlerContext {
             parent_id: None,
             theater_tx: None,
             shutdown_controller: Some(shutdown_controller),
+            waits: Waits::default(),
         }
     }
 
@@ -99,6 +105,9 @@ pub struct HandlerRegistry {
     /// The actor that spawned the actor these handlers belong to, passed to
     /// handlers as [`HandlerContext::parent_id`].
     parent_id: Option<TheaterId>,
+    /// Passed to handlers as [`HandlerContext::waits`]. Every registry cloned
+    /// from this one shares it, so a runtime's actors all do.
+    waits: Waits,
 }
 
 impl Default for HandlerRegistry {
@@ -113,6 +122,7 @@ impl HandlerRegistry {
             handlers: Vec::new(),
             replay_chain: None,
             parent_id: None,
+            waits: Waits::default(),
         }
     }
 
@@ -131,6 +141,11 @@ impl HandlerRegistry {
     /// The spawner of the actor these handlers are for.
     pub fn parent_id(&self) -> Option<TheaterId> {
         self.parent_id
+    }
+
+    /// The waits between the actors whose handlers come from this registry.
+    pub fn waits(&self) -> &Waits {
+        &self.waits
     }
 
     pub fn replay_chain(&self) -> Option<&Vec<ChainEvent>> {
@@ -167,6 +182,7 @@ impl HandlerRegistry {
 impl Clone for HandlerRegistry {
     fn clone(&self) -> Self {
         let mut new_registry = HandlerRegistry::new();
+        new_registry.waits = self.waits.clone();
         for handler in &self.handlers {
             // Each handler creates a fresh instance of itself (no config override)
             new_registry.handlers.push(handler.create_instance(None));
@@ -206,6 +222,7 @@ impl HandlerRegistry {
         permissions: Option<&crate::config::permissions::HandlerPermission>,
     ) -> Self {
         let mut new_registry = HandlerRegistry::new();
+        new_registry.waits = self.waits.clone();
         for handler in &self.handlers {
             let matching_config = configs.iter().find(|c| c.type_name() == handler.name());
             if matching_config.is_some_and(|c| c.denied()) {
