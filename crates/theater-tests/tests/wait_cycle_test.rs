@@ -219,10 +219,9 @@ async fn an_actor_that_waits_on_itself_errs() {
 async fn a_send_that_can_complete_still_waits() {
     let [a, b, c] = actors().await;
     // b and c both outrun a, and b's caller waits on it: no cycle.
-    let (from_b, from_c) =
-        tokio::join!(c.run(format!("ask {} flood {} 400", b.id, a.id)), async {
-            b.run("count".to_string()).await
-        });
+    let (from_b, from_c) = tokio::join!(c.run(format!("ask {} flood {} 400", b.id, a.id)), async {
+        b.run("count".to_string()).await
+    });
     assert_eq!(from_b, Ok("sent 400".to_string()));
     assert_eq!(from_c, Ok("0".to_string()));
     a.has_received(400).await;
