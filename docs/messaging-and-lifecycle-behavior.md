@@ -607,3 +607,19 @@ queue and are never dropped, because the CLI exits on the root's. Verified on
 host #38 (theater 94f1b6b): root listening in 9 s. The general rule: anything
 that holds a subscription must read it while the actors it watches run,
 including while it waits on one of them.
+
+## 12. A guest call blocks its thread, and tokio is told (wisp t-a6ed73a96317)
+
+An actor's guest code runs on a tokio worker and doesn't yield until it
+returns. A task that the actor's loop had just woken sat in that worker's LIFO
+slot, which other workers don't steal from. So when two calls were queued on an
+actor, the first call's caller could get its answer only once the second had
+ended, and a timeout around its wait couldn't fire either. In wisp, `theater-repl
+inspect` hung through a long evaluation this way and then said the session wasn't
+busy.
+
+`PackInstance::call_guest` (`crates/theater/src/pack_bridge.rs`) now runs the
+guest under `tokio::task::block_in_place`, which hands the worker's other tasks
+to another thread first. A current-thread runtime has no other thread: there a
+guest call still holds up everything else. Test:
+`pack_bridge::tests::a_task_woken_before_a_guest_call_does_not_wait_for_it`.

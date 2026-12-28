@@ -23,6 +23,7 @@
 
 use anyhow::{Context, Result};
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -354,6 +355,30 @@ impl std::fmt::Display for Trapped {
 
 impl std::error::Error for Trapped {}
 
+/// Run `call`, which runs guest code, telling tokio that it blocks.
+///
+/// Guest code doesn't yield: a call can hold its worker thread for minutes. A
+/// task woken on that worker just before (the caller of the actor's previous
+/// call, a chain subscriber, the receiver of a message the guest sent) waits in
+/// the worker's LIFO slot, which other workers don't steal from, so it would
+/// wait for the whole call, its own timeouts included. `block_in_place` hands
+/// the worker's tasks to another thread first. A current-thread runtime has no
+/// other thread, and refuses it, so there the call runs as it is.
+async fn blocking<F: Future>(call: F) -> F::Output {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    let single = Handle::try_current()
+        .is_ok_and(|runtime| runtime.runtime_flavor() == RuntimeFlavor::CurrentThread);
+    let mut call = std::pin::pin!(call);
+    std::future::poll_fn(|cx| {
+        if single {
+            call.as_mut().poll(cx)
+        } else {
+            tokio::task::block_in_place(|| call.as_mut().poll(cx))
+        }
+    })
+    .await
+}
+
 impl PackInstance {
     /// Wrap a freshly instantiated engine instance for Theater use.
     pub fn new(
@@ -385,7 +410,8 @@ impl PackInstance {
             return Err(Trapped(why.clone()).into());
         }
         self.instance.set_deadline(ticks);
-        match packr_core::call_with_value(&mut self.instance, function, input).await {
+        let call = packr_core::call_with_value(&mut self.instance, function, input);
+        match blocking(call).await {
             Ok(value) => Ok(value),
             Err(CallError::Engine(e @ EngineError::Call { .. })) => {
                 let why = e.to_string();
@@ -819,6 +845,34 @@ fn decode_function_result(value: Value) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A task woken just before a guest call runs during the call, not after
+    /// it: its caller's answer doesn't wait for the actor's next call.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_task_woken_before_a_guest_call_does_not_wait_for_it() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        let waiter = tokio::spawn(async move {
+            rx.await.unwrap();
+            seen_tx.send(()).unwrap();
+        });
+        // Let the waiter start waiting.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // On a worker, as an actor's loop is. The "guest" holds its thread until
+        // the waiter has run, or gives up.
+        let ran_during = tokio::spawn(async move {
+            tx.send(()).unwrap();
+            blocking(async move { seen_rx.recv_timeout(Duration::from_secs(5)).is_ok() }).await
+        });
+        assert!(ran_during.await.unwrap(), "the woken task waited");
+        waiter.await.unwrap();
+    }
+
+    /// A current-thread runtime refuses `block_in_place`; the call still runs.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_guest_call_runs_on_a_current_thread_runtime() {
+        assert_eq!(blocking(async { 7 }).await, 7);
+    }
 
     #[tokio::test]
     async fn module_cache_hits_on_identical_bytes() {
