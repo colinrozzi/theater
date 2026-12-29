@@ -319,12 +319,14 @@ impl Handler for RpcHandler {
         // ----------------------------------------------------------------
         let theater_tx = self.theater_tx.clone();
         let callees = self.callees.clone();
+        let waits = ctx.waits.clone();
         imports.define(
             "theater:simple/rpc",
             "call",
             pact_result_host_fn(move |input: Value| {
                 let theater_tx = theater_tx.clone();
                 let callees = callees.clone();
+                let waits = waits.clone();
 
                 async move {
                     // Parse input: tuple of (actor-id, function, params, options)
@@ -381,6 +383,7 @@ impl Handler for RpcHandler {
                         .map(Duration::from_millis)
                         .unwrap_or(Duration::from_secs(30)); // Default 30s timeout
 
+                    let _waiting = waits.begin_bounded(caller, target_id);
                     let result = tokio::time::timeout(
                         timeout,
                         target_handle.call_function(function, params),

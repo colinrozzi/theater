@@ -62,10 +62,11 @@ trap, which means the instance itself is broken, ends the actor.
 is about broken instances, not about refusing requests.
 
 **So:** keep a sharp line between the two. When something is wrong with a call rather than
-with the instance, answer it as an error.
+with the instance, answer it as an error. That includes a call that can never complete: a
+send or a request to an actor that is itself waiting on the sender is an error, not a hang.
 
 *Decided 2026-12-25, with the one above; #300 stopped arguments of the wrong type ending an
-actor.*
+actor. Calls that can never complete: 2026-12-27 (ticket t-0bc629).*
 
 ## Where it's going: a whole Theater node in the browser
 

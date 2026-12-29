@@ -30,6 +30,7 @@ pub mod events;
 
 use theater::actor::handle::ActorHandle;
 use theater::actor::types::ActorError;
+use theater::actor::waits::Waits;
 use theater::config::permissions::{HandlerPermission, MessageServerPermissions};
 use theater::handler::{Handler, HandlerContext, SharedActorInstance};
 use theater::messages::{
@@ -129,13 +130,15 @@ fn check_send(recipients: &Recipients, sender: TheaterId, target: TheaterId) -> 
         "message refused: {target} accepts messages from: {who} (not {sender})"
     ))
 }
-use std::future::Future;
+use std::future::{poll_fn, Future};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Instant;
 use thiserror::Error;
-use tokio::sync::mpsc::{Receiver, Sender};
-use tokio::sync::Notify;
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::mpsc::{OwnedPermit, Receiver, Sender, WeakSender};
+use tokio::sync::{oneshot, Notify};
 use tracing::{debug, error, info};
 
 /// Drops at scope exit and emits a `phase=... elapsed_ms=...` debug line.
@@ -236,14 +239,28 @@ enum RouterCommand {
     },
     RouteMessage {
         command: MessageCommand,
+        sender: Option<Sending>,
     },
+    /// The target of a channel open didn't accept it
+    ForgetChannel {
+        channel_id: ChannelId,
+    },
+}
+
+/// The actor whose call sends a message, and waits while the target's mailbox
+/// is full. `None` in its place: the host, which no actor waits on, or an actor
+/// whose call has already begun a wait on the target.
+struct Sending {
+    actor_id: TheaterId,
+    waits: Waits,
 }
 
 /// High-throughput message router using channel-based architecture (no locks!)
 ///
 /// This router runs as a single task that owns the actor registry HashMap.
 /// All operations go through message passing, eliminating lock contention.
-/// Can handle 100k+ messages/sec with zero blocking.
+/// Can handle 100k+ messages/sec with zero blocking: a message that has to wait,
+/// for room in a mailbox or for an answer, waits in a task of its own.
 #[derive(Clone)]
 pub struct MessageRouter {
     command_tx: Sender<RouterCommand>,
@@ -261,7 +278,7 @@ impl MessageRouter {
         let (command_tx, command_rx) = tokio::sync::mpsc::channel(10000);
 
         // Spawn the router task that owns the actor registry
-        tokio::spawn(Self::router_task(command_rx));
+        tokio::spawn(Self::router_task(command_tx.downgrade(), command_rx));
 
         Self { command_tx }
     }
@@ -300,8 +317,12 @@ impl MessageRouter {
 
     /// Route a message command to the appropriate actor
     pub async fn route_message(&self, command: MessageCommand) -> Result<()> {
+        self.route(command, None).await
+    }
+
+    async fn route(&self, command: MessageCommand, sender: Option<Sending>) -> Result<()> {
         self.command_tx
-            .send(RouterCommand::RouteMessage { command })
+            .send(RouterCommand::RouteMessage { command, sender })
             .await
             .map_err(|e| anyhow::anyhow!("Failed to send route command: {}", e))?;
 
@@ -309,7 +330,10 @@ impl MessageRouter {
     }
 
     /// Main router task - owns the actor registry, zero lock contention!
-    async fn router_task(mut command_rx: Receiver<RouterCommand>) {
+    async fn router_task(
+        command_tx: WeakSender<RouterCommand>,
+        mut command_rx: Receiver<RouterCommand>,
+    ) {
         info!("MessageRouter task started");
 
         // These HashMaps are owned by this task - no Arc, no RwLock needed!
@@ -333,12 +357,13 @@ impl MessageRouter {
                     actors.remove(&actor_id);
                 }
 
-                RouterCommand::RouteMessage { command } => {
-                    if let Err(e) =
-                        Self::handle_route_command(&actors, &mut channels, command).await
-                    {
-                        error!("Router: Failed to route message: {}", e);
-                    }
+                RouterCommand::RouteMessage { command, sender } => {
+                    Self::handle_route_command(&command_tx, &actors, &mut channels, command, sender)
+                        .await
+                }
+
+                RouterCommand::ForgetChannel { channel_id } => {
+                    channels.remove(&channel_id);
                 }
             }
         }
@@ -346,12 +371,80 @@ impl MessageRouter {
         info!("MessageRouter task stopped");
     }
 
+    /// Put `message` in `target_id`'s mailbox, and answer once it is there. If the
+    /// mailbox is full, that is when it has room; or it is an error now, if the
+    /// target is waiting on the sender and so will never make any.
+    async fn deliver(
+        mailbox: &Sender<ActorMessage>,
+        target_id: TheaterId,
+        message: ActorMessage,
+        sender: Option<Sending>,
+        response_tx: oneshot::Sender<Result<()>>,
+    ) {
+        let message = match mailbox.try_send(message) {
+            Ok(()) => {
+                let _ = response_tx.send(Ok(()));
+                return;
+            }
+            Err(TrySendError::Closed(_)) => {
+                let _ = response_tx.send(Err(anyhow::anyhow!("Actor stopped: {}", target_id)));
+                return;
+            }
+            Err(TrySendError::Full(message)) => message,
+        };
+        let put = move |room: Result<OwnedPermit<_>, _>| match room {
+            Ok(room) => {
+                room.send(message);
+                Ok(())
+            }
+            Err(_) => Err(anyhow::anyhow!("Actor stopped: {}", target_id)),
+        };
+
+        // Take a place in the mailbox's queue here, not in the task, so messages
+        // that have to wait still arrive in the order they were routed.
+        // (Unconstrained: the first poll must not be put off by tokio's budget.)
+        let mut room = Box::pin(tokio::task::unconstrained(mailbox.clone().reserve_owned()));
+        if let Poll::Ready(room) = poll_fn(|cx| Poll::Ready(room.as_mut().poll(cx))).await {
+            let _ = response_tx.send(put(room));
+            return;
+        }
+        tokio::spawn(async move {
+            let mut waiting = None;
+            if let Some(Sending { actor_id, waits }) = sender {
+                tokio::select! {
+                    biased;
+                    room = &mut room => {
+                        let _ = response_tx.send(put(room));
+                        return;
+                    }
+                    begun = waits.begin(actor_id, target_id) => match begun {
+                        Ok(begun) => waiting = Some(begun),
+                        Err(deadlock) => {
+                            let _ = response_tx.send(Err(anyhow::anyhow!(
+                                "mailbox full: {}: {}",
+                                target_id,
+                                deadlock
+                            )));
+                            return;
+                        }
+                    },
+                }
+            }
+            let sent = put(room.await);
+            // Before the sender hears, as it may go on to wait on another actor.
+            drop(waiting);
+            let _ = response_tx.send(sent);
+        });
+    }
+
     /// Handle routing a MessageCommand to the appropriate actor
     async fn handle_route_command(
+        command_tx: &WeakSender<RouterCommand>,
         actors: &HashMap<TheaterId, Sender<ActorMessage>>,
         channels: &mut HashMap<ChannelId, ChannelState>,
         command: MessageCommand,
-    ) -> Result<()> {
+        sender: Option<Sending>,
+    ) {
         match command {
             MessageCommand::SendMessage {
                 target_id,
@@ -359,11 +452,7 @@ impl MessageRouter {
                 response_tx,
             } => {
                 if let Some(mailbox) = actors.get(&target_id) {
-                    mailbox
-                        .send(message)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("Failed to send to mailbox: {}", e))?;
-                    let _ = response_tx.send(Ok(()));
+                    Self::deliver(mailbox, target_id, message, sender, response_tx).await;
                 } else {
                     let _ =
                         response_tx.send(Err(anyhow::anyhow!("Actor not found: {}", target_id)));
@@ -384,7 +473,7 @@ impl MessageRouter {
                         let _ = response_tx.send(Err(anyhow::anyhow!(
                             "Cannot open channel to external participant"
                         )));
-                        return Ok(());
+                        return;
                     }
                 };
 
@@ -400,41 +489,46 @@ impl MessageRouter {
                         initial_msg: initial_message,
                     });
 
-                    mailbox
-                        .send(msg)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("Failed to send channel open: {}", e))?;
+                    // Track the channel first, so the target can use it as soon as it
+                    // has the open.
+                    info!(
+                        "Router: Tracking channel {} (initiator: {:?}, target: {:?})",
+                        channel_id, initiator_id, target_id
+                    );
+                    channels.insert(
+                        channel_id.clone(),
+                        ChannelState {
+                            initiator_id,
+                            target_id: target_id.clone(),
+                            is_open: true,
+                        },
+                    );
+                    let (delivered_tx, delivered_rx) = tokio::sync::oneshot::channel();
+                    Self::deliver(mailbox, *actor_id, msg, sender, delivered_tx).await;
 
-                    // Wait for actor's response and track the channel if accepted
-                    match wrapped_response_rx.await {
-                        Ok(Ok(accepted)) => {
-                            if accepted {
-                                // Track the channel
-                                info!(
-                                    "Router: Tracking channel {} (initiator: {:?}, target: {:?})",
-                                    channel_id, initiator_id, target_id
-                                );
-                                channels.insert(
-                                    channel_id.clone(),
-                                    ChannelState {
-                                        initiator_id: initiator_id.clone(),
-                                        target_id: target_id.clone(),
-                                        is_open: true,
-                                    },
-                                );
+                    // The answer takes as long as the target does, so it is waited
+                    // for here and not by the router.
+                    let command_tx = command_tx.clone();
+                    tokio::spawn(async move {
+                        let answer = match delivered_rx.await {
+                            Ok(Ok(())) => wrapped_response_rx.await.unwrap_or_else(|e| {
+                                Err(anyhow::anyhow!(
+                                    "Actor didn't respond to channel open: {}",
+                                    e
+                                ))
+                            }),
+                            Ok(Err(e)) => Err(e),
+                            Err(e) => Err(anyhow::anyhow!("Failed to send channel open: {}", e)),
+                        };
+                        if !matches!(answer, Ok(true)) {
+                            if let Some(command_tx) = command_tx.upgrade() {
+                                let _ = command_tx
+                                    .send(RouterCommand::ForgetChannel { channel_id })
+                                    .await;
                             }
-                            let _ = response_tx.send(Ok(accepted));
                         }
-                        Ok(Err(e)) => {
-                            let _ = response_tx.send(Err(e));
-                        }
-                        Err(e) => {
-                            let _ = response_tx.send(Err(anyhow::anyhow!(
-                                "Actor didn't respond to channel open: {}",
-                                e
-                            )));
-                        }
-                    }
+                        let _ = response_tx.send(answer);
+                    });
                 } else {
                     let _ =
                         response_tx.send(Err(anyhow::anyhow!("Actor not found: {}", target_id)));
@@ -451,7 +545,7 @@ impl MessageRouter {
                 if let Some(channel_state) = channels.get(&channel_id) {
                     if !channel_state.is_open {
                         let _ = response_tx.send(Err(anyhow::anyhow!("Channel is closed")));
-                        return Ok(());
+                        return;
                     }
 
                     // Determine the recipient (the OTHER participant)
@@ -463,7 +557,7 @@ impl MessageRouter {
                         let _ = response_tx.send(Err(anyhow::anyhow!(
                             "Sender is not a participant in this channel"
                         )));
-                        return Ok(());
+                        return;
                     };
 
                     // Route the message to the recipient
@@ -474,10 +568,7 @@ impl MessageRouter {
                                     channel_id,
                                     msg: message,
                                 });
-                                mailbox.send(msg).await.map_err(|e| {
-                                    anyhow::anyhow!("Failed to send channel message: {}", e)
-                                })?;
-                                let _ = response_tx.send(Ok(()));
+                                Self::deliver(mailbox, *actor_id, msg, sender, response_tx).await;
                             } else {
                                 let _ = response_tx.send(Err(anyhow::anyhow!(
                                     "Recipient actor not found: {}",
@@ -511,7 +602,7 @@ impl MessageRouter {
                         let _ = response_tx.send(Err(anyhow::anyhow!(
                             "Sender is not a participant in this channel"
                         )));
-                        return Ok(());
+                        return;
                     }
 
                     // Notify the other participant
@@ -527,7 +618,9 @@ impl MessageRouter {
                                 let msg = ActorMessage::ChannelClose(ActorChannelClose {
                                     channel_id: channel_id.clone(),
                                 });
-                                let _ = mailbox.send(msg).await;
+                                info!("Router: Closed channel {}", channel_id);
+                                Self::deliver(mailbox, *actor_id, msg, sender, response_tx).await;
+                                return;
                             }
                         }
                         ChannelParticipant::External => {
@@ -543,8 +636,6 @@ impl MessageRouter {
                 }
             }
         }
-
-        Ok(())
     }
 }
 
@@ -954,6 +1045,11 @@ impl Handler for MessageServerHandler {
         let recipients2 = self.recipients.clone();
         let recipients3 = self.recipients.clone();
         let recipients_for_register = self.recipients.clone();
+        let waits = ctx.waits.clone();
+        let waits2 = ctx.waits.clone();
+        let waits3 = ctx.waits.clone();
+        let waits4 = ctx.waits.clone();
+        let waits5 = ctx.waits.clone();
 
         // For register() host function
         let actor_id_for_register = self.actor_id;
@@ -1073,6 +1169,10 @@ impl Handler for MessageServerHandler {
             "send",
             pact_result_host_fn(move |input: Value| {
                 let router = router.clone();
+                let sender = Sending {
+                    actor_id: id,
+                    waits: waits.clone(),
+                };
                 let recipients = recipients.clone();
                 async move {
                     let _ph = PhaseLog::new("message_server.send");
@@ -1093,7 +1193,7 @@ impl Handler for MessageServerHandler {
                         response_tx,
                     };
 
-                    if let Err(e) = router.route_message(command).await {
+                    if let Err(e) = router.route(command, Some(sender)).await {
                         return Err(Value::String(e.to_string()));
                     }
 
@@ -1112,6 +1212,7 @@ impl Handler for MessageServerHandler {
             "request",
             pact_result_host_fn(move |input: Value| {
                 let router = router2.clone();
+                let waits = waits2.clone();
                 let recipients = recipients2.clone();
                 async move {
                     let _ph = PhaseLog::new("message_server.request");
@@ -1125,6 +1226,11 @@ impl Handler for MessageServerHandler {
                     };
                     check_send(&recipients, id, target_id).map_err(Value::String)?;
 
+                    // From here until the answer, for room in the mailbox included.
+                    let _waiting = waits
+                        .begin(id, target_id)
+                        .await
+                        .map_err(|e| Value::String(e.to_string()))?;
                     let (response_tx, response_rx) = tokio::sync::oneshot::channel();
                     let (cmd_response_tx, cmd_response_rx) = tokio::sync::oneshot::channel();
 
@@ -1233,22 +1339,26 @@ impl Handler for MessageServerHandler {
             "open-channel",
             pact_result_host_fn(move |input: Value| {
                 let router = router3.clone();
+                let waits = waits3.clone();
                 let recipients = recipients3.clone();
                 async move {
                     let _ph = PhaseLog::new("message_server.open_channel");
                     let (address, initial_msg) = parse_address_and_message(&input)?;
                     let current_actor_id = id;
 
-                    let target_id = match TheaterId::parse(&address) {
-                        Ok(target) => {
-                            check_send(&recipients, current_actor_id, target)
-                                .map_err(Value::String)?;
-                            ChannelParticipant::Actor(target)
-                        }
+                    let target = match TheaterId::parse(&address) {
+                        Ok(id) => id,
                         Err(e) => {
                             return Err(Value::String(format!("Failed to parse actor ID: {}", e)))
                         }
                     };
+                    check_send(&recipients, current_actor_id, target).map_err(Value::String)?;
+                    // Until the target accepts or refuses, as for a request.
+                    let _waiting = waits
+                        .begin(current_actor_id, target)
+                        .await
+                        .map_err(|e| Value::String(e.to_string()))?;
+                    let target_id = ChannelParticipant::Actor(target);
 
                     let channel_id =
                         ChannelId::new(&ChannelParticipant::Actor(current_actor_id), &target_id);
@@ -1288,6 +1398,10 @@ impl Handler for MessageServerHandler {
             "send-on-channel",
             pact_result_host_fn(move |input: Value| {
                 let router = router4.clone();
+                let sender = Sending {
+                    actor_id: id,
+                    waits: waits4.clone(),
+                };
                 async move {
                     let _ph = PhaseLog::new("message_server.send_on_channel");
                     let (channel_id_str, msg) = parse_address_and_message(&input)?;
@@ -1308,7 +1422,7 @@ impl Handler for MessageServerHandler {
                         response_tx,
                     };
 
-                    if let Err(e) = router.route_message(command).await {
+                    if let Err(e) = router.route(command, Some(sender)).await {
                         return Err(Value::String(e.to_string()));
                     }
 
@@ -1327,6 +1441,10 @@ impl Handler for MessageServerHandler {
             "close-channel",
             pact_result_host_fn(move |input: Value| {
                 let router = router5.clone();
+                let sender = Sending {
+                    actor_id: id,
+                    waits: waits5.clone(),
+                };
                 async move {
                     let _ph = PhaseLog::new("message_server.close_channel");
                     let channel_id_str = parse_string(&input)?;
@@ -1346,7 +1464,7 @@ impl Handler for MessageServerHandler {
                         response_tx,
                     };
 
-                    if let Err(e) = router.route_message(command).await {
+                    if let Err(e) = router.route(command, Some(sender)).await {
                         return Err(Value::String(e.to_string()));
                     }
 
@@ -1747,6 +1865,69 @@ mod tests {
 
         // Hash should be non-zero
         assert!(!hashes[0].1.as_bytes().iter().all(|&b| b == 0));
+    }
+
+    fn send_to(target_id: TheaterId, n: u8) -> (MessageCommand, oneshot::Receiver<Result<()>>) {
+        let (response_tx, response_rx) = oneshot::channel();
+        let command = MessageCommand::SendMessage {
+            target_id,
+            message: ActorMessage::Send(ActorSend { data: vec![n] }),
+            response_tx,
+        };
+        (command, response_rx)
+    }
+
+    /// One actor's full mailbox holds up its own senders and nobody else's, and
+    /// what waits for room arrives in the order it was routed.
+    #[tokio::test]
+    async fn a_full_mailbox_only_holds_up_its_own_senders() {
+        let router = MessageRouter::new();
+        let (full, open) = (TheaterId::generate(), TheaterId::generate());
+        let (full_tx, mut full_rx) = tokio::sync::mpsc::channel(1);
+        let (open_tx, _open_rx) = tokio::sync::mpsc::channel(1);
+        router.register_actor(full, full_tx).await.unwrap();
+        router.register_actor(open, open_tx).await.unwrap();
+
+        let mut answers = Vec::new();
+        for n in 0..50 {
+            let (command, answer) = send_to(full, n);
+            router.route_message(command).await.unwrap();
+            answers.push(answer);
+        }
+        let (command, answer) = send_to(open, 0);
+        router.route_message(command).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), answer)
+            .await
+            .expect("held up by another actor's mailbox")
+            .unwrap()
+            .unwrap();
+
+        for n in 0..50 {
+            match full_rx.recv().await {
+                Some(ActorMessage::Send(ActorSend { data })) => assert_eq!(data, [n]),
+                other => panic!("{other:?}"),
+            }
+        }
+        for answer in answers {
+            answer.await.unwrap().unwrap();
+        }
+    }
+
+    /// A sender waiting for room hears if the actor stops.
+    #[tokio::test]
+    async fn a_waiting_send_errs_when_the_actor_stops() {
+        let router = MessageRouter::new();
+        let id = TheaterId::generate();
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        router.register_actor(id, tx).await.unwrap();
+        let (command, first) = send_to(id, 0);
+        router.route_message(command).await.unwrap();
+        first.await.unwrap().unwrap();
+        let (command, second) = send_to(id, 1);
+        router.route_message(command).await.unwrap();
+        drop(rx);
+        let why = second.await.unwrap().unwrap_err().to_string();
+        assert!(why.contains("stopped"), "{why}");
     }
 
     fn recipients(entries: &[(TheaterId, Option<TheaterId>, Option<Vec<&str>>)]) -> Recipients {
