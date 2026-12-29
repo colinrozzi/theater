@@ -1104,6 +1104,39 @@ fn accept_error_is_per_connection(e: &std::io::Error) -> bool {
     )
 }
 
+/// Stop `actor_id`'s listener: the port is free when this returns. `listen`
+/// gives the socket to its accept loop, so ending that task is what closes it.
+/// The loop awaits nothing but the next accept or a backoff, so aborting it
+/// loses no accepted connection, and joining it doesn't wait on the actor,
+/// which is busy making this call.
+async fn close_listener(
+    st: &SharedTcpState,
+    actor_id: TheaterId,
+    listener_id: u64,
+) -> Result<(), Value> {
+    let accept_loop = {
+        let mut accept_tasks = st.accept_tasks.lock().await;
+        match accept_tasks.get(&listener_id) {
+            None => {
+                return Err(Value::String(format!(
+                    "Listener not found: {}",
+                    id_to_string(listener_id)
+                )))
+            }
+            Some((owner, _)) if *owner != actor_id => {
+                return Err(Value::String(format!(
+                    "Listener {} not owned by this actor",
+                    id_to_string(listener_id)
+                )))
+            }
+            Some(_) => accept_tasks.remove(&listener_id).expect("just found").1,
+        }
+    };
+    accept_loop.abort();
+    let _ = accept_loop.await; // a JoinError: it was aborted
+    Ok(())
+}
+
 /// Background accept loop for a `listen`ing socket. Factored out of the `listen`
 /// closure so it can be unit-tested directly.
 ///
@@ -2937,19 +2970,7 @@ impl Handler for TcpHandler {
                     let listener_id_str = parse_string(&input)?;
                     let listener_id = string_to_id(&listener_id_str)?;
 
-                    let mut listeners = st.listeners.lock().await;
-                    let entry = listeners.get(&listener_id).ok_or_else(|| {
-                        Value::String(format!("Listener not found: {}", listener_id_str))
-                    })?;
-
-                    if entry.owner != actor_id {
-                        return Err(Value::String(format!(
-                            "Listener {} not owned by this actor",
-                            listener_id_str
-                        )));
-                    }
-
-                    listeners.remove(&listener_id);
+                    close_listener(&st, actor_id, listener_id).await?;
                     debug!("tcp close listener={}", listener_id);
                     Ok::<Value, Value>(Value::Tuple(vec![]))
                 }
@@ -4282,6 +4303,40 @@ mod tests {
             TcpListener::bind(addr).await.is_ok(),
             "port must be free after the accept loop is cancelled and joined"
         );
+    }
+
+    // `close-listener` ends the accept loop `listen` started, which holds the
+    // socket: the port is free once it returns, and only its owner may.
+    #[tokio::test]
+    async fn close_listener_frees_the_port_for_its_owner_only() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st = Arc::new(SharedTcpState::new(None, None));
+        let owner = TheaterId::generate();
+        let (op_tx, _op_rx) = tokio::sync::mpsc::channel::<ActorOperation>(4);
+        let (info_tx, _info_rx) = tokio::sync::mpsc::channel(4);
+        let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::channel(4);
+        let accept_loop = tokio::spawn(run_accept_loop(
+            listener,
+            1,
+            "127.0.0.1:0".into(),
+            CancellationToken::new(),
+            Arc::new(None),
+            st.clone(),
+            owner,
+            ActorHandle::new(op_tx, info_tx, ctrl_tx),
+            Duration::from_secs(10),
+        ));
+        st.accept_tasks.lock().await.insert(1, (owner, accept_loop));
+
+        let other = close_listener(&st, TheaterId::generate(), 1).await;
+        assert!(format!("{other:?}").contains("not owned"), "{other:?}");
+        assert!(TcpListener::bind(addr).await.is_err(), "still listening");
+
+        assert!(close_listener(&st, owner, 1).await.is_ok());
+        assert!(TcpListener::bind(addr).await.is_ok(), "the port is free");
+        let again = close_listener(&st, owner, 1).await;
+        assert!(format!("{again:?}").contains("not found"), "{again:?}");
     }
 
     #[test]
