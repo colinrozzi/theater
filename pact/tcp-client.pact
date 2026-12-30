@@ -18,6 +18,12 @@ interface tcp-client {
         // handler, so it is part of the tcp-client contract.
         handle-connection-transfer: func(connection-id: string) -> result<_, string>
 
+        // Called once with the outcome of a tcp.connect-async, by the id it
+        // returned: ok, and connection-id is a connection ready to use, or why
+        // it failed. An error from here closes the connection. Only an actor
+        // that calls connect-async needs to export this.
+        on-connect: func(connection-id: string, outcome: result<_, string>) -> result<_, string>
+
         // Called when data arrives on a connection in active/once mode.
         on-data: func(connection-id: string, data: list<u8>) -> result<_, string>
 

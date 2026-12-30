@@ -15,6 +15,14 @@
 //!
 //! This prevents race conditions where data arrives before the handoff completes.
 //!
+//! ## Connecting Without Waiting
+//!
+//! `connect()` holds the calling actor until the address answers or the connect
+//! deadline passes (10 s by default). `connect-async()` returns the
+//! connection's id at once, and `on-connect` gets the outcome under that id:
+//! ok, and the connection is ready, or the error `connect()` would have given.
+//! If the actor stops first, the connect is dropped and its socket closed.
+//!
 //! ## Data Modes (Erlang-style)
 //!
 //! Connections support three data modes via `set-active()`:
@@ -1281,6 +1289,144 @@ async fn handle_accepted_connection(
     }
 }
 
+/// What `connect` and `connect-async` both need to make a connection.
+#[derive(Clone)]
+struct Connector {
+    st: Arc<SharedTcpState>,
+    actor_id: TheaterId,
+    allowed_connect: Option<Vec<String>>,
+    tls_ctx: Arc<Option<TlsContext>>,
+    tls_error: Option<String>,
+    deadline: Option<std::time::Duration>,
+}
+
+impl Connector {
+    /// Everything that can refuse a connect before any socket is made.
+    async fn check(&self, address: &str) -> Result<(), Value> {
+        check_address(&self.allowed_connect, "connect", address)?;
+        refuse_broken_tls(&self.tls_error, "connect")?;
+        self.st.check_connection_limit().await
+    }
+
+    /// Connect to `address`, with the TLS handshake if configured. The entry is
+    /// active, in passive data mode, and not yet in the shared map. Dropping
+    /// the future closes its socket.
+    async fn open(&self, address: &str) -> Result<ConnectionEntry, String> {
+        let tcp_stream = connect_within(address, self.deadline).await?;
+        let peer_addr = tcp_stream.peer_addr().map_err(|e| e.to_string())?;
+
+        // Apply TLS if configured AND auto_handshake is enabled.
+        // STARTTLS-style protocols set client_tls.auto_handshake = false:
+        // the connector is built (so upgrade-to-tls-client works) but
+        // connect() returns a plain TCP stream until the actor explicitly
+        // upgrades it after negotiating the STARTTLS handshake.
+        let tls = self
+            .tls_ctx
+            .as_ref()
+            .as_ref()
+            .filter(|c| c.client_auto_handshake)
+            .and_then(|c| Some((c.client_connector.as_ref()?, c.client_handshake_timeout)));
+        let (stream, peer_cert_sha256) = match tls {
+            None => (UnifiedStream::Plain(tcp_stream), None),
+            Some((connector, handshake_deadline)) => {
+                // Extract hostname from address for SNI
+                let server_name =
+                    tls::parse_server_name(address.split(':').next().unwrap_or(address))
+                        .map_err(|e| e.to_string())?;
+                debug!(
+                    "tcp connect: performing TLS handshake with SNI {:?}",
+                    server_name
+                );
+                let tls_stream =
+                    client_handshake_within(connector, server_name, tcp_stream, handshake_deadline)
+                        .await
+                        .map_err(|e| format!("TLS handshake failed: {}", e))?;
+                info!("tcp connect: TLS handshake complete");
+                let cert = peer_cert_sha256(&tls_stream);
+                (UnifiedStream::ClientTls(tls_stream), cert)
+            }
+        };
+
+        Ok(ConnectionEntry {
+            stream: Arc::new(Mutex::new(StreamState::Full(Box::new(stream)))),
+            peer_addr,
+            origin: ConnOrigin::Connected(address.to_string()),
+            owner: self.actor_id,
+            state: ConnectionState::Active, // Outbound = active
+            data_mode: DataMode::Passive,
+            reader: None,
+            peer_cert_sha256,
+        })
+    }
+}
+
+/// The part of `connect-async` that waits: connect, then tell the actor with
+/// `on-connect`. `cancel` is the actor's own token: when the actor stops, a
+/// connect still under way is dropped, which closes its socket, and nobody is
+/// told.
+async fn run_connect_async(
+    connector: Connector,
+    conn_id: u64,
+    address: String,
+    actor_handle: ActorHandle,
+    cancel: CancellationToken,
+) {
+    let opened = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            debug!("tcp connect-async conn={} to {} dropped: the actor stopped", conn_id, address);
+            return;
+        }
+        opened = connector.open(&address) => opened,
+    };
+
+    let st = &connector.st;
+    let outcome = match opened {
+        Ok(entry) => {
+            let mut connections = st.connections.lock().await;
+            // Asked under the lock: the actor's cleanup cancels first and then
+            // takes this lock to remove what the actor owns, so either it finds
+            // this entry or the entry is dropped here.
+            if cancel.is_cancelled() {
+                return;
+            }
+            connections.insert(conn_id, entry);
+            debug!("tcp connected (async) to {} as conn={}", address, conn_id);
+            Ok(Box::new(Value::Tuple(vec![])))
+        }
+        Err(e) => {
+            debug!("tcp connect-async conn={} to {}: {}", conn_id, address, e);
+            Err(Box::new(Value::String(e)))
+        }
+    };
+
+    let connected = outcome.is_ok();
+    let params = Value::Tuple(vec![
+        Value::String(id_to_string(conn_id)),
+        Value::Result {
+            ok_type: ValueType::Tuple(vec![]),
+            err_type: ValueType::String,
+            value: outcome,
+        },
+    ]);
+    if let Err(e) = actor_handle
+        .call_function("theater:simple/tcp-client.on-connect".to_string(), params)
+        .await
+    {
+        error!("Failed to call on-connect for conn={}: {}", conn_id, e);
+        // Unless on-connect handed it to another actor before it failed.
+        let still_ours = st
+            .connections
+            .lock()
+            .await
+            .get(&conn_id)
+            .is_some_and(|c| c.owner == connector.actor_id);
+        if connected && still_ours {
+            close_and_remove_connection(st, conn_id).await;
+        }
+    }
+}
+
 /// Core logic for the `transfer-async` host function, factored out of the
 /// closure so it can be unit-tested without a wasm guest.
 ///
@@ -1628,12 +1774,16 @@ impl Handler for TcpHandler {
         let cancel_token_for_listen = self.cancellation_token.clone();
 
         // Clone state and actor_id for each closure
-        let st_connect = state.clone();
-        let allowed_connect_list = self.config.allowed_connect.clone();
-        let aid_connect = actor_id_for_closures;
-        let tls_for_connect = self.tls_context.clone();
-        let tls_error_connect = self.tls_error.clone();
-        let connect_deadline = deadline_secs(self.config.connect_timeout_secs, CONNECT_TIMEOUT);
+        let connector = Connector {
+            st: state.clone(),
+            actor_id: actor_id_for_closures,
+            allowed_connect: self.config.allowed_connect.clone(),
+            tls_ctx: self.tls_context.clone(),
+            tls_error: self.tls_error.clone(),
+            deadline: deadline_secs(self.config.connect_timeout_secs, CONNECT_TIMEOUT),
+        };
+        let actor_handle_for_connect_async = self.actor_handle.clone();
+        let cancel_token_for_connect_async = self.cancellation_token.clone();
 
         let st_listen = state.clone();
         let allowed_listen_list = self.config.allowed_listen.clone();
@@ -1698,93 +1848,56 @@ impl Handler for TcpHandler {
         // connect(address: string) -> result<string, string>
         // Outbound connections are immediately active
         // ----------------------------------------------------------------
+        let connector_for_connect = connector.clone();
         imports.define(
             "theater:simple/tcp",
             "connect",
             pact_result_host_fn(move |input: Value| {
-                let st = st_connect.clone();
-                let allowed_connect = allowed_connect_list.clone();
-                let actor_id = aid_connect;
-                let tls_ctx = tls_for_connect.clone();
-                let tls_error = tls_error_connect.clone();
+                let connector = connector_for_connect.clone();
                 async move {
                     let _ph = PhaseLog::new("tcp.connect");
                     let address = parse_string(&input)?;
-                    check_address(&allowed_connect, "connect", &address)?;
-                    refuse_broken_tls(&tls_error, "connect")?;
-                    st.check_connection_limit().await?;
+                    connector.check(&address).await?;
                     debug!("tcp connect to {}", address);
 
-                    let tcp_stream = connect_within(&address, connect_deadline)
-                        .await
-                        .map_err(Value::String)?;
-
-                    let peer_addr = tcp_stream
-                        .peer_addr()
-                        .map_err(|e| Value::String(e.to_string()))?;
-
-                    // Apply TLS if configured AND auto_handshake is enabled.
-                    // STARTTLS-style protocols set client_tls.auto_handshake = false:
-                    // the connector is built (so upgrade-to-tls-client works) but
-                    // connect() returns a plain TCP stream until the actor explicitly
-                    // upgrades it after negotiating the STARTTLS handshake.
-                    let auto_handshake = tls_ctx
-                        .as_ref()
-                        .as_ref()
-                        .map(|c| c.client_auto_handshake)
-                        .unwrap_or(true);
-                    let unified_stream = if !auto_handshake {
-                        UnifiedStream::Plain(tcp_stream)
-                    } else if let Some(ref ctx) = *tls_ctx {
-                        if let Some(ref connector) = ctx.client_connector {
-                            // Extract hostname from address for SNI
-                            let server_name = tls::parse_server_name(
-                                address.split(':').next().unwrap_or(&address),
-                            )
-                            .map_err(|e| Value::String(e.to_string()))?;
-
-                            debug!(
-                                "tcp connect: performing TLS handshake with SNI {:?}",
-                                server_name
-                            );
-                            let tls_stream = client_handshake_within(
-                                connector,
-                                server_name,
-                                tcp_stream,
-                                ctx.client_handshake_timeout,
-                            )
-                            .await
-                            .map_err(|e| Value::String(format!("TLS handshake failed: {}", e)))?;
-                            info!("tcp connect: TLS handshake complete");
-                            UnifiedStream::ClientTls(tls_stream)
-                        } else {
-                            UnifiedStream::Plain(tcp_stream)
-                        }
-                    } else {
-                        UnifiedStream::Plain(tcp_stream)
-                    };
-
-                    let peer_cert = match &unified_stream {
-                        UnifiedStream::ClientTls(tls) => peer_cert_sha256(tls),
-                        _ => None,
-                    };
-                    let id = st.next_id();
-                    st.connections.lock().await.insert(
-                        id,
-                        ConnectionEntry {
-                            stream: Arc::new(Mutex::new(StreamState::Full(Box::new(
-                                unified_stream,
-                            )))),
-                            peer_addr,
-                            origin: ConnOrigin::Connected(address.clone()),
-                            owner: actor_id,
-                            state: ConnectionState::Active, // Outbound = active
-                            data_mode: DataMode::Passive,
-                            reader: None,
-                            peer_cert_sha256: peer_cert,
-                        },
-                    );
+                    let entry = connector.open(&address).await.map_err(Value::String)?;
+                    let id = connector.st.next_id();
+                    connector.st.connections.lock().await.insert(id, entry);
                     debug!("tcp connected to {} as conn={}", address, id);
+                    Ok::<Value, Value>(Value::String(id_to_string(id)))
+                }
+            }),
+        );
+        // ----------------------------------------------------------------
+        // connect-async(address: string) -> result<string, string>
+        // Non-blocking sibling of `connect`: answers the id at once, connects
+        // in a detached task, and calls on-connect with the outcome.
+        // ----------------------------------------------------------------
+        imports.define(
+            "theater:simple/tcp",
+            "connect-async",
+            pact_result_host_fn(move |input: Value| {
+                let connector = connector.clone();
+                let actor_handle_arc = actor_handle_for_connect_async.clone();
+                let cancel = cancel_token_for_connect_async.clone();
+                async move {
+                    let _ph = PhaseLog::new("tcp.connect_async");
+                    let address = parse_string(&input)?;
+                    connector.check(&address).await?;
+                    let actor_handle =
+                        actor_handle_arc.lock().unwrap().clone().ok_or_else(|| {
+                            Value::String("Actor handle not available".to_string())
+                        })?;
+
+                    let id = connector.st.next_id();
+                    debug!("tcp connect-async to {} as conn={}", address, id);
+                    tokio::spawn(run_connect_async(
+                        connector,
+                        id,
+                        address,
+                        actor_handle,
+                        cancel,
+                    ));
                     Ok::<Value, Value>(Value::String(id_to_string(id)))
                 }
             }),

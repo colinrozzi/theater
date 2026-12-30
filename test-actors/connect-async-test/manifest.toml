@@ -1,0 +1,6 @@
+name = "connect-async-test"
+version = "0.1.0"
+package = "target/wasm32-unknown-unknown/release/connect_async_test_actor.wasm"
+
+[[handler]]
+type = "tcp"

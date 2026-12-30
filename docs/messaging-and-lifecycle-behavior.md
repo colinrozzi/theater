@@ -317,7 +317,7 @@ Paths are under `crates/`; "rt" is `theater/src/theater_runtime.rs`.
   `theater-tests/tests/spawn_permissions_test.rs`.
 - **tcp address allowlists** (ticket 0075 follow-up, 2026-11-07).
   `allowed_listen` and `allowed_connect` (`theater-handler-tcp/src/lib.rs:85`)
-  are checked by `listen()` and `connect()` before any socket is made
+  are checked by `listen()`, `connect()` and `connect-async()` before any socket is made
   (lib.rs:1382, lib.rs:1296, `check_address` at lib.rs:145). An entry is
   `"host:port"` or `"host"` (any port); hosts compare as written, ignoring
   case, and nothing is resolved: `"127.0.0.1:7800"` refuses
@@ -328,7 +328,7 @@ Paths are under `crates/`; "rt" is `theater/src/theater_runtime.rs`.
   tcp actor in the runtime: `max_connections` limits nothing. The shared state
   is made with none (`TcpHandler::new`, lib.rs:858), a manifest's value only
   narrows its children's (lib.rs:227), and the one check
-  (`check_connection_limit`, lib.rs:794) runs in `connect()` (lib.rs:1715),
+  (`check_connection_limit`, lib.rs:794) runs in `connect()` and `connect-async()`,
   never on an accepted connection, so a listener's connections are uncapped
   whatever a manifest says (checked at 82a4106, 2026-12-09, fern, experiment
   0342: an actor that needs a cap counts in its own code, as field-node's
@@ -623,3 +623,33 @@ guest under `tokio::task::block_in_place`, which hands the worker's other tasks
 to another thread first. A current-thread runtime has no other thread: there a
 guest call still holds up everything else. Test:
 `pack_bridge::tests::a_task_woken_before_a_guest_call_does_not_wait_for_it`.
+
+## 13. Connecting without holding up the actor (t-6bf7cecab0bd)
+
+Checked on branch `agent/connect-async-d7f3f5` (2026-12-30), tests in
+`theater-tests/tests/connect_async_test.rs`.
+
+- `tcp.connect` holds the calling actor until the address answers or
+  `connect_timeout_secs` passes, and then for the TLS handshake if there is one.
+  Calls to the actor queue meanwhile.
+- `tcp.connect-async(address)` returns an id at once. The connect runs in a
+  task of its own (`run_connect_async`, `theater-handler-tcp/src/lib.rs`), with
+  the same deadlines and TLS, and its outcome arrives as a call to the actor's
+  `theater:simple/tcp-client.on-connect(connection-id, outcome)`. On ok the id is
+  the connection's, active and passive as after `connect`. Before that, and
+  after an error, the id names no connection.
+- What `connect` refuses before making a socket (`allowed_connect`, TLS that
+  can't be built, the connection limit) `connect-async` refuses in its answer,
+  and there is no event. Everything else, a name that doesn't resolve included,
+  is told to `on-connect`.
+- An `on-connect` that errors, or isn't exported, closes the connection, as a
+  failed `handle-connection-transfer` does after `transfer-async`.
+- **If the actor stops first**, the connect is dropped, its socket is closed
+  and nobody is told. A peer that had already accepted sees the connection
+  close (mid-handshake: with no close_notify). One that never answered sees no
+  more SYNs. The actor's shutdown doesn't wait for this. A connect that
+  completes just as the actor stops is closed too: it is added under the
+  connection map's lock only if the actor isn't stopping, and the actor's cleanup
+  takes that lock after saying it is.
+- A connect under way can't be cancelled, except by stopping the actor: `close`
+  on its id answers "Connection not found".

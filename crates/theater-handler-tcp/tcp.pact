@@ -1,7 +1,7 @@
 // Theater TCP Interface
 //
 // Raw TCP networking for actors.
-// Provides connect, listen, accept, send, receive, and close operations.
+// Provides connect, connect-async, listen, accept, send, receive, and close operations.
 //
 // Connection lifecycle:
 // 1. accept() returns a connection in PENDING state (no data flows yet)
@@ -22,6 +22,20 @@ interface tcp {
         // Connect to a remote TCP address, returns connection ID
         // Connection is immediately active in passive data mode
         connect: func(address: string) -> result<string, string>
+
+        // Non-blocking connect: returns at once with an id, and the outcome
+        // arrives later as a call to this actor's tcp-client.on-connect with
+        // that id. On ok the id is the connection's, active in passive data
+        // mode as connect's is; until then (and after an error) it names no
+        // connection. on-connect is called once for each id returned, never
+        // before the handler that called connect-async has returned. The
+        // deadlines are connect's (connect_timeout_secs, then the TLS
+        // handshake's). What connect refuses without connecting, such as an
+        // address not in allowed_connect, is an Err here, with no on-connect.
+        // If on-connect errors or isn't exported, the connection is closed.
+        // If the actor stops first, the connect is dropped: its socket is
+        // closed and on-connect isn't called.
+        connect-async: func(address: string) -> result<string, string>
 
         // Start listening on address, returns listener ID
         listen: func(address: string) -> result<string, string>
