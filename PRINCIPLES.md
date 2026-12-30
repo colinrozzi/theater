@@ -67,6 +67,26 @@ with the instance, answer it as an error.
 *Decided 2026-12-25, with the one above; #300 stopped arguments of the wrong type ending an
 actor.*
 
+## Nothing an actor waits for on the network should hold up its other callers
+
+An actor handles one call at a time, so a host function that waits holds up everyone who
+calls that actor. Where the wait depends on another machine, there is a form that returns
+at once and tells the actor the outcome later, as an event.
+
+**Why:** `tcp.connect` waits up to 10 s for an address that doesn't answer. An actor that
+drives several peers, such as ntwk's syncer, was held up for all of them by one machine
+that was off. An actor per peer also works around that (ntwk PR 23), but then every
+application has to build it.
+
+**So:** `tcp.connect-async` answers an id, and `on-connect` gets the connection or the error
+under that id, the way data and accepted connections arrive. An actor with other callers
+uses it; `connect` stays for one that has nothing else to do. What the actor started ends
+with the actor: a connect still under way is dropped and its socket closed.
+
+*The async connector: Colin, 2026-12-30: "I'm happy with an async connector" (tickets
+t-a5909d and t-6bf7ce). The general rule, the reasons and the shape (one event, the
+connection's own id) were decided in building, ticket t-6bf7ce.*
+
 ## Where it's going: a whole Theater node in the browser
 
 The long-term goal is to run a full Theater node in a browser tab, so front ends can be
