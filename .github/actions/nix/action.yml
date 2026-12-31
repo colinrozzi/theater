@@ -1,0 +1,46 @@
+name: nix
+description: Nix, with cache.colinrozzi.com as a substituter (signed box-1, by the nixos box), when the password is given.
+inputs:
+  cache-password:
+    description: secrets.NIX_CACHE_PASSWORD; without it (a fork's pull request) only cache.nixos.org is used
+    default: ""
+runs:
+  using: composite
+  steps:
+    # Determinate's daemon writes the netrc that Nix reads, and writes it again while it runs, so a password added to
+    # that file is lost. It's told of another to take in instead, before it first starts:
+    # https://docs.determinate.systems/determinate-nix/determinate-nixd/
+    - name: The cache's password
+      shell: bash
+      env:
+        PASSWORD: ${{ inputs.cache-password }}
+      run: |
+        umask 077
+        if [ -n "$PASSWORD" ]; then
+          printf 'machine cache.colinrozzi.com\nlogin nix\npassword %s\n' "$PASSWORD" > "$RUNNER_TEMP/netrc"
+          echo '{"authentication":{"additionalNetrcSources":["/etc/determinate/netrc.cache"]}}' > "$RUNNER_TEMP/config.json"
+          sudo install -d -m755 /etc/determinate
+          sudo install -m600 "$RUNNER_TEMP/netrc" /etc/determinate/netrc.cache
+          sudo install -m644 "$RUNNER_TEMP/config.json" /etc/determinate/config.json
+          rm "$RUNNER_TEMP/netrc" "$RUNNER_TEMP/config.json"
+          echo 'NIX_CACHE_CONF=extra-substituters = https://cache.colinrozzi.com' >> "$GITHUB_ENV"
+        else
+          echo 'NIX_CACHE_CONF=' >> "$GITHUB_ENV"
+        fi
+    - uses: DeterminateSystems/nix-installer-action@main
+      with:
+        extra-conf: |
+          extra-trusted-public-keys = box-1:+V6i0m3IAytWdHiS/R0o/Git7VMLZ28WCaxHj2jS6gA=
+          ${{ env.NIX_CACHE_CONF }}
+    # The daemon takes it in a moment after it starts, and a Nix that's refused before that does without the cache for a
+    # minute, which is long enough to begin compiling everything. A run without it is right, only slow: so a warning
+    - name: Nix can log in to the cache
+      if: inputs.cache-password != ''
+      shell: bash
+      run: |
+        for i in $(seq 15); do
+          if said=$(nix store info --store https://cache.colinrozzi.com 2>&1); then echo "the cache answers, at try $i"; exit 0; fi
+          sleep 1
+        done
+        echo "$said"
+        echo "::warning::Nix can't use cache.colinrozzi.com: what it has is compiled here instead"
