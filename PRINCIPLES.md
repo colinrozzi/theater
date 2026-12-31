@@ -87,6 +87,22 @@ with the actor: a connect still under way is dropped and its socket closed.
 t-a5909d and t-6bf7ce). The general rule, the reasons and the shape (one event, the
 connection's own id) were decided in building, ticket t-6bf7ce.*
 
+## A file in the store is whole or not there
+
+The content store never writes a file in place. It writes to the store's own `tmp/`, then
+renames the file to where it belongs.
+
+**Why:** content already there is not written again, so a file cut short would be kept for
+good, under a hash that isn't its own. A reader could also see a file half-written, or
+empty.
+
+**So:** every write in `theater-store` (content, labels, the `hash` file) goes through
+`write_whole`, and returns only once the file is in place. This is about
+readers and killed processes: nothing is fsynced, so a power cut can still lose or shorten
+a recent write. Storing the same content again repairs a file of the wrong length.
+
+*Decided in building, ticket t-3c173d.*
+
 ## Where it's going: a whole Theater node in the browser
 
 The long-term goal is to run a full Theater node in a browser tab, so front ends can be
