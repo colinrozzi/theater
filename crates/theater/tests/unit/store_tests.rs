@@ -1,5 +1,6 @@
 use tempfile::tempdir;
 use theater::{ContentRef, ContentStore, Label};
+use theater_store::HashAlg;
 
 #[tokio::test]
 async fn test_content_store_basic() {
@@ -12,8 +13,8 @@ async fn test_content_store_basic() {
     let test_content = b"test content data".to_vec();
     let content_ref = store.store(test_content.clone()).await;
 
-    // Verify the hash
-    let content_ref_obj = ContentRef::from_content(&test_content);
+    // A new store makes sha256 refs
+    let content_ref_obj = ContentRef::from_content_with(HashAlg::Sha256, &test_content);
     let expected_hash = content_ref_obj.hash();
     assert_eq!(content_ref.hash(), expected_hash);
 

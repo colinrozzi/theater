@@ -957,7 +957,8 @@ pub enum MessageCommand {
 pub enum SubscribeReply {
     /// The subscriber is on the actor's chain; its terminal event will arrive.
     Subscribed,
-    /// No actor (and no chain) with that id.
+    /// No actor (and no chain) with that id: there never was one, or its teardown
+    /// has finished and the runtime has forgotten it.
     NoSuchActor,
     /// The actor's terminal event was already emitted, with this cause. The
     /// subscriber was not added.

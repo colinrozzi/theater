@@ -62,10 +62,9 @@ jobs:
           '
 
       - name: Integration tests
-        run: nix develop --command cargo test -p theater --test contract_enforcement_test --test pact_contract_test --test golden_chain_test --test composite_integration_test --test self_contained_replay_test
-
-      - name: Handler integration tests
-        run: nix develop --command cargo test -p theater-tests -p theater-handler-tcp --tests
+        # Every file in every crate's tests/. Don't name them one by one: a file
+        # left off such a list stops compiling and nobody sees it.
+        run: nix develop --command cargo test --workspace --test '*'
 
   coverage:
     name: Coverage
@@ -93,13 +92,7 @@ jobs:
         run: |
           nix develop --command bash -c '
             cargo llvm-cov clean --workspace
-            cargo llvm-cov --no-report -p theater --lib \
-              --test contract_enforcement_test \
-              --test pact_contract_test \
-              --test golden_chain_test \
-              --test composite_integration_test
-            cargo llvm-cov --no-report -p theater-tests -p theater-handler-tcp --tests
-            cargo llvm-cov --no-report --workspace --lib --exclude theater
+            cargo llvm-cov --no-report --workspace --lib --test "*"
             cargo llvm-cov report --lcov --output-path lcov.info
             echo "=== Coverage summary ==="
             cargo llvm-cov report --summary-only

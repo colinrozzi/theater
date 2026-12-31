@@ -172,10 +172,7 @@
             cargo test --lib "''${@}"
             echo ""
             echo "=== Running integration tests ==="
-            cargo test -p theater --test golden_chain_test --test composite_integration_test "''${@}"
-            echo ""
-            echo "=== Running handler integration tests ==="
-            cargo test -p theater-tests "''${@}"
+            cargo test --workspace --test '*' "''${@}"
           '';
 
           # Verify all crates can be packaged for publishing

@@ -1,0 +1,6 @@
+name = "task-manager"
+version = "0.1.0"
+package = "target/wasm32-unknown-unknown/release/task_manager.wasm"
+
+[[handler]]
+type = "self"
