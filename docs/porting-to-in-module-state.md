@@ -9,7 +9,7 @@ is the *why* + the runtime mechanism.
 > argument and first return of every export — **will not run** on the current
 > runtime (its export signatures no longer match what the runtime calls). Porting
 > to in-module state is part of the one-commit per-actor rework, alongside
-> `wit→pact`, `runtime→self`, and the `packr-guest 0.24` bump.
+> `wit→pact`, `runtime→self`, and the `packr-guest 0.26` bump.
 
 ## The mental model (one paragraph)
 
@@ -56,14 +56,18 @@ finish; it's ~90 lines and shows every piece below.
 ## Step by step
 
 1. **Depend on `theater-guest`** (it re-exports `packr-guest`) and
-   `use theater_guest::State;`. Fleet guest baseline is **packr 0.24**; until
+   `use theater_guest::State;`. Fleet guest baseline is **packr 0.26**; until
    `theater-guest` is published to crates.io, depend on it by git rev of this
    repo's `crates/theater-guest`:
    ```toml
-   packr-guest   = { version = "0.24", features = ["derive"] }
-   packr-abi     = { version = "0.24", default-features = false }  # GraphValue codegen refs packr_abi directly
+   packr-guest   = { version = "0.26", features = ["derive"] }
+   packr-abi     = { version = "0.26", default-features = false }  # GraphValue codegen refs packr_abi directly
    theater-guest = { git = "https://github.com/colinrozzi/theater", rev = "<merge-commit>" }
    ```
+   All three have to be the same packr: with two `packr-guest`s the link fails on
+   `__pack_alloc`. Since packr 0.25 a `list<u8>` is decoded to `Value::Bytes`, one
+   buffer, not a `Value::List` of `Value::U8`. Read either with `Value::as_bytes()`: a
+   `match` on `Value::List` alone still compiles, and finds no bytes.
 
 2. **Define your state type** and derive the trio:
    ```rust
@@ -116,7 +120,7 @@ finish; it's ~90 lines and shows every piece below.
    (`type = "runtime"` now wires the runtime-wide *control* interface, not per-actor
    `log`/`shutdown`, so leaving it stale mis-wires or fails the actor.)
 
-7. **Rebuild + recompose** with `packr-guest 0.24`, fold in the wit→pact and
+7. **Rebuild + recompose** with `packr-guest 0.26`, fold in the wit→pact and
    runtime→self changes, and run your scenario suite. On the new runtime a state
    mismatch fails **at spawn** (`MissingInterfaceMetadata` / signature mismatch),
    not at test time — so if it spawns and your calls round-trip, you're on the new

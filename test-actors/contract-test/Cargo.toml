@@ -9,7 +9,7 @@ edition = "2021"
 crate-type = ["cdylib"]
 
 [dependencies]
-packr-guest = "0.24"
+packr-guest = "0.26"
 theater-guest = { path = "../../crates/theater-guest" }
 
 [profile.release]

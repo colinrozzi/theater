@@ -118,9 +118,9 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "packr-abi"
-version = "0.24.1"
+version = "0.26.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "37a3e818f64611d4141c33c5fa53cb1b2258e422fec6dd33579478d5370b971f"
+checksum = "521459a9a4cfbb4d6f4cca4f5d49d4a7a3a3bbe84bb79bc940ce0dcbad96c50c"
 dependencies = [
  "hashbrown",
  "sha2",
@@ -128,9 +128,9 @@ dependencies = [
 
 [[package]]
 name = "packr-derive"
-version = "0.24.1"
+version = "0.26.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "66479c98d5f25bf4666e4bd25cc4f6c456d23603aa3cab8beb03290542165fbb"
+checksum = "3b67304ad6464d38f4490a6f47980ca6cccd11dc9034677f1c71e5495f6a45ee"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -139,9 +139,9 @@ dependencies = [
 
 [[package]]
 name = "packr-guest"
-version = "0.24.1"
+version = "0.26.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "66a0492b1a064b55abbaeade861e36afc59696cc7e3052f4e4c106ecc26b5bde"
+checksum = "f736c6f24363b047fccc2ec7df53a03a8a834209d8121f62b5843009af54933f"
 dependencies = [
  "dlmalloc",
  "packr-abi",
@@ -151,9 +151,9 @@ dependencies = [
 
 [[package]]
 name = "packr-guest-macros"
-version = "0.24.1"
+version = "0.26.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "589bb1dd2eb3c91063307d36b98d37a1fc715e84c7a2563c606d051fd26b1ddb"
+checksum = "9ef24538dfa317ca63e3d596ec3dc4badd0c027cfbfa25a895f54041ce8cc691"
 dependencies = [
  "packr-abi",
  "proc-macro2",

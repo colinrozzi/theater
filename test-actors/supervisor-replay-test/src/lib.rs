@@ -195,7 +195,7 @@ fn handle_send(input: Value) -> Value {
     // The host passes params `tuple<list<u8>>`; value-mode unwraps the 1-tuple
     // to the message bytes. Accept either shape defensively.
     let msg_bytes = match input {
-        Value::List { .. } => extract_bytes(input),
+        Value::Bytes(_) | Value::List { .. } => extract_bytes(input),
         Value::Tuple(mut items) if !items.is_empty() => extract_bytes(items.remove(items.len() - 1)),
         _ => vec![],
     };
@@ -275,18 +275,9 @@ fn handle_actor_event(input: Value) -> Value {
 // Helpers
 // ============================================================================
 
-/// Extract bytes from a Value::List of U8
+/// Extract the bytes of a `list<u8>`
 fn extract_bytes(value: Value) -> Vec<u8> {
-    match value {
-        Value::List { items, .. } => items
-            .into_iter()
-            .filter_map(|v| match v {
-                Value::U8(b) => Some(b),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
+    value.as_bytes().map(|b| b.into_owned()).unwrap_or_default()
 }
 
 /// Return an error result
