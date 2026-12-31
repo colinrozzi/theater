@@ -1,10 +1,10 @@
 // Theater TCP Interface
 //
 // Raw TCP networking for actors.
-// Provides connect, connect-async, listen, accept, send, receive, and close operations.
+// Provides connect, connect-async, listen, send, receive, and close operations.
 //
 // Connection lifecycle:
-// 1. accept() returns a connection in PENDING state (no data flows yet)
+// 1. handle-connection gives a connection in PENDING state (no data flows yet)
 // 2. Call activate() to start using the connection, OR
 // 3. Call transfer() to hand the connection to another actor
 //
@@ -37,12 +37,10 @@ interface tcp {
         // closed and on-connect isn't called.
         connect-async: func(address: string) -> result<string, string>
 
-        // Start listening on address, returns listener ID
+        // Start listening on address, returns listener ID. Each connection that
+        // arrives is a call to this actor's tcp-client.handle-connection, with the
+        // connection in PENDING state - must call activate() or transfer()
         listen: func(address: string) -> result<string, string>
-
-        // Accept connection from listener, blocks until connection arrives
-        // Returns connection in PENDING state - must call activate() or transfer()
-        accept: func(listener-id: string) -> result<string, string>
 
         // Activate a pending connection so this actor can send/receive on it
         // Connection starts in passive data mode (use set-active to change)

@@ -8,10 +8,10 @@
 //!
 //! Connections can be transferred between actors for the "accept and hand off" pattern:
 //!
-//! 1. Acceptor calls `accept()` - connection starts in PENDING state
+//! 1. Acceptor receives `handle-connection` (from its `listen()`) - connection starts in PENDING state
 //! 2. Acceptor spawns a worker actor
 //! 3. Acceptor calls `transfer(conn_id, worker_id)` - atomically transfers and activates
-//! 4. Worker receives `handle-connection` callback and can immediately send/receive
+//! 4. Worker receives `handle-connection-transfer` callback and can immediately send/receive
 //!
 //! This prevents race conditions where data arrives before the handoff completes.
 //!
@@ -557,13 +557,6 @@ struct TcpReceiver {
     allowed_connect: Option<Vec<String>>,
 }
 
-/// A tracked TCP listener with ownership
-struct ListenerEntry {
-    listener: TcpListener,
-    address: Arc<str>,
-    owner: TheaterId,
-}
-
 /// Shared TCP state across all actor instances.
 ///
 /// This state is shared via Arc, so all TcpHandler instances in a Theater
@@ -709,7 +702,6 @@ async fn send_bounded(
 
 struct SharedTcpState {
     connections: Mutex<HashMap<u64, ConnectionEntry>>,
-    listeners: Mutex<HashMap<u64, ListenerEntry>>,
     next_id: AtomicU64,
     max_connections: Option<u32>,
     /// Inactivity timeout for active/once-mode read loops (from
@@ -721,8 +713,7 @@ struct SharedTcpState {
     idle_timeout_ms: AtomicU64,
     /// Per active-`listen()` accept loop: `listener_id -> (owner, JoinHandle)`.
     /// `listen()` moves the `TcpListener` into a detached accept-loop task, so
-    /// the socket fd lives ONLY in that task — it is NOT in `listeners` (that
-    /// map is the manual `accept()` path). On actor shutdown the handler cancels
+    /// the socket fd lives ONLY in that task. On actor shutdown the handler cancels
     /// the loop and JOINs its handle here so the `TcpListener` is provably
     /// dropped (fd released) before the handler acks shutdown — otherwise a
     /// stop-then-spawn (e.g. supervisor restart) rebinds the port before the fd
@@ -747,7 +738,6 @@ impl SharedTcpState {
     fn new(max_connections: Option<u32>, idle_timeout: Option<std::time::Duration>) -> Self {
         Self {
             connections: Mutex::new(HashMap::new()),
-            listeners: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             max_connections,
             idle_timeout_ms: AtomicU64::new(duration_to_ms(idle_timeout)),
@@ -1659,7 +1649,7 @@ impl Handler for TcpHandler {
         let actor_id_for_cleanup = self.actor_id.clone();
 
         // Wait for shutdown, then clean up all resources OWNED BY THIS ACTOR.
-        // The connections + listeners maps are shared across every TcpHandler
+        // The connections and accept_tasks maps are shared across every TcpHandler
         // instance in the runtime — one map, many actors. So the cleanup must
         // filter by owner; clearing the whole map would wipe in-flight
         // connections owned by other actors. For TLS connections it also
@@ -1739,20 +1729,6 @@ impl Handler for TcpHandler {
                 );
             }
 
-            // Same owner-filter for listeners.
-            {
-                let mut listeners = shared_state.listeners.lock().await;
-                let before = listeners.len();
-                listeners.retain(|_, entry| Some(entry.owner) != actor_id_val);
-                let removed = before - listeners.len();
-                if removed > 0 {
-                    info!(
-                        "TCP handler closed {} listeners owned by actor {:?}",
-                        removed, actor_id_val
-                    );
-                }
-            }
-
             info!("TCP handler shutdown complete");
             Ok(())
         })
@@ -1823,10 +1799,6 @@ impl Handler for TcpHandler {
         let aid_listen = actor_id_for_closures;
         let tls_for_listen = self.tls_context.clone();
         let tls_error_listen = self.tls_error.clone();
-
-        let st_accept = state.clone();
-        let aid_accept = actor_id_for_closures;
-        let tls_for_accept = self.tls_context.clone();
 
         let st_activate = state.clone();
         let aid_activate = actor_id_for_closures;
@@ -2013,92 +1985,6 @@ impl Handler for TcpHandler {
                         .insert(listener_id, (actor_id, accept_handle));
 
                     Ok::<Value, Value>(Value::String(id_to_string(listener_id)))
-                }
-            }),
-        );
-        // ----------------------------------------------------------------
-        // accept(listener-id: string) -> result<string, string>
-        // Manual accept - returns connection in PENDING state
-        // ----------------------------------------------------------------
-        imports.define(
-            "theater:simple/tcp",
-            "accept",
-            pact_result_host_fn(move |input: Value| {
-                let st = st_accept.clone();
-                let actor_id = aid_accept;
-                let tls_ctx = tls_for_accept.clone();
-                async move {
-                    let _ph = PhaseLog::new("tcp.accept");
-                    let listener_id_str = parse_string(&input)?;
-                    let listener_id = string_to_id(&listener_id_str)?;
-                    debug!("tcp accept on listener={}", listener_id);
-
-                    // Check ownership
-                    let mut listeners = st.listeners.lock().await;
-                    let entry = listeners.get_mut(&listener_id).ok_or_else(|| {
-                        Value::String(format!("Listener not found: {}", listener_id_str))
-                    })?;
-
-                    if entry.owner != actor_id {
-                        return Err(Value::String(format!(
-                            "Listener {} not owned by this actor",
-                            listener_id_str
-                        )));
-                    }
-                    let listen_addr = entry.address.clone();
-
-                    let (tcp_stream, peer_addr) = entry
-                        .listener
-                        .accept()
-                        .await
-                        .map_err(|e| Value::String(e.to_string()))?;
-
-                    let conn_id = st.next_id();
-                    drop(listeners); // Release lock before acquiring connections lock
-
-                    // Apply TLS if configured
-                    let unified_stream = if let Some(ctx) = tls_ctx
-                        .as_ref()
-                        .as_ref()
-                        .filter(|c| c.server_auto_handshake)
-                    {
-                        if let Some(ref acceptor) = ctx.server_acceptor {
-                            debug!(
-                                "tcp manual accept: performing TLS handshake for conn={}",
-                                conn_id
-                            );
-                            let tls_stream = acceptor.accept(tcp_stream).await.map_err(|e| {
-                                Value::String(format!("TLS handshake failed: {}", e))
-                            })?;
-                            info!(
-                                "tcp manual accept: TLS handshake complete for conn={}",
-                                conn_id
-                            );
-                            UnifiedStream::ServerTls(tls_stream)
-                        } else {
-                            UnifiedStream::Plain(tcp_stream)
-                        }
-                    } else {
-                        UnifiedStream::Plain(tcp_stream)
-                    };
-
-                    st.connections.lock().await.insert(
-                        conn_id,
-                        ConnectionEntry {
-                            stream: Arc::new(Mutex::new(StreamState::Full(Box::new(
-                                unified_stream,
-                            )))),
-                            peer_addr,
-                            origin: ConnOrigin::Accepted(listen_addr),
-                            owner: actor_id,
-                            state: ConnectionState::Pending, // Starts pending!
-                            data_mode: DataMode::Passive,
-                            reader: None,
-                            peer_cert_sha256: None,
-                        },
-                    );
-                    debug!("tcp accepted conn={} from {} (pending)", conn_id, peer_addr);
-                    Ok::<Value, Value>(Value::String(id_to_string(conn_id)))
                 }
             }),
         );
@@ -4450,6 +4336,15 @@ mod tests {
         assert!(TcpListener::bind(addr).await.is_ok(), "the port is free");
         let again = close_listener(&st, owner, 1).await;
         assert!(format!("{again:?}").contains("not found"), "{again:?}");
+    }
+
+    // Connections come only through `handle-connection`: `listen` gives its socket
+    // to the accept loop, so an `accept` beside it would have no socket to read.
+    #[test]
+    fn the_interface_offers_listen_and_no_accept() {
+        let interface = tcp_interface();
+        assert!(interface.function_hash("listen").is_some());
+        assert!(interface.function_hash("accept").is_none());
     }
 
     #[test]
