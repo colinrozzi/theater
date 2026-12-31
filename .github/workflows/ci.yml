@@ -21,8 +21,6 @@ jobs:
         with:
           cache-password: ${{ secrets.NIX_CACHE_PASSWORD }}
 
-      - uses: DeterminateSystems/magic-nix-cache-action@main
-
       - name: Cargo.lock is up to date
         # --locked fails if Cargo.lock is stale, so a dep added to a Cargo.toml
         # without regenerating the lock is caught here at PR time rather than
@@ -47,8 +45,6 @@ jobs:
       - uses: ./.github/actions/nix
         with:
           cache-password: ${{ secrets.NIX_CACHE_PASSWORD }}
-
-      - uses: DeterminateSystems/magic-nix-cache-action@main
 
       - name: Unit tests
         run: nix develop .#ci-test --command tools/ci-cargo.sh test --workspace --lib
@@ -79,8 +75,6 @@ jobs:
       - uses: ./.github/actions/nix
         with:
           cache-password: ${{ secrets.NIX_CACHE_PASSWORD }}
-
-      - uses: DeterminateSystems/magic-nix-cache-action@main
 
       - name: Build test actors
         run: |
@@ -157,7 +151,6 @@ jobs:
       - uses: ./.github/actions/nix
         with:
           cache-password: ${{ secrets.NIX_CACHE_PASSWORD }}
-      - uses: DeterminateSystems/magic-nix-cache-action@main
 
       - name: Build the theater CLI
         run: nix develop .#ci-release --command tools/ci-cargo.sh build -p theater-cli --release
