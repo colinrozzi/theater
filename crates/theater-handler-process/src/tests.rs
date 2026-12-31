@@ -550,6 +550,34 @@ async fn pty_ctrl_c_interrupts_foreground() {
     assert_eq!(exit.signal, Some(libc::SIGINT));
 }
 
+/// A background job of a non-interactive shell starts with SIGINT and SIGQUIT
+/// ignored, and an ignored signal stays ignored across fork and exec. The
+/// child must not inherit that from us, or ^C does nothing in its terminal.
+/// (One test for both kinds of child: it changes the whole test process.)
+#[tokio::test]
+async fn ignored_signals_are_not_inherited() {
+    let old = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
+    let pty = spawn_process(&pty_sh("echo READY; sleep 30", 80, 24), &cfg());
+    let piped = spawn_process(&sh("echo READY; sleep 30"), &cfg());
+    unsafe { libc::signal(libc::SIGINT, old) };
+    let (mut pty, mut piped) = (pty.unwrap(), piped.unwrap());
+
+    read_until(&mut pty.output, "READY").await;
+    pty.pty.clone().unwrap().write_all(&[0x03]).await.unwrap();
+    read_until(&mut piped.output, "READY").await;
+    signal_group(piped.os_pid, libc::SIGINT).unwrap();
+
+    let wait = Duration::from_secs(5);
+    let pty_exit = tokio::time::timeout(wait, wait_exit(&mut pty.status)).await;
+    let piped_exit = tokio::time::timeout(wait, wait_exit(&mut piped.status)).await;
+    let signals = (
+        pty_exit.map(|e| e.signal).ok(),
+        piped_exit.map(|e| e.signal).ok(),
+    );
+    let interrupted = Some(Some(libc::SIGINT));
+    assert_eq!(signals, (interrupted, interrupted), "(PTY, pipes)");
+}
+
 // ---- run -------------------------------------------------------------------
 
 #[tokio::test]

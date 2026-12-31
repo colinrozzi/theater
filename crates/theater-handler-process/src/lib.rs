@@ -14,6 +14,9 @@
 //!   the handler acks shutdown (the #225 resource-release-before-ack pattern).
 //! - Process groups: each child leads its own group (`process_group(0)`, or
 //!   `setsid` for a PTY), so `signal`/`kill`/teardown reach its descendants.
+//! - Signals: each child starts with the default signal actions, however the
+//!   host was started, so ^C in a PTY and `signal` work even when Theater runs
+//!   as a shell's background job (which ignores SIGINT).
 //! - Output is never dropped (unlike UDP): readers push into a BOUNDED queue
 //!   and block when it is full, so a slow actor backpressures the child exactly
 //!   like a full pipe. One ordered queue per process carries stdout and stderr
@@ -586,6 +589,19 @@ struct Spawned {
     tasks: Vec<JoinHandle<()>>,
 }
 
+/// `pre_exec` hook for every child: put the standard signals back to their
+/// default action. An ignored signal stays ignored across fork and exec, and
+/// we may have been started with some ignored (a non-interactive shell ignores
+/// SIGINT and SIGQUIT in its background jobs, `nohup` ignores SIGHUP). Runs
+/// between fork and exec: async-signal-safe calls only.
+fn default_signals() -> std::io::Result<()> {
+    for sig in 1..32 {
+        // Fails for SIGKILL and SIGSTOP, which are always at their default.
+        unsafe { libc::signal(sig, libc::SIG_DFL) };
+    }
+    Ok(())
+}
+
 fn spawn_process(spec: &SpawnSpec, cfg: &ProcessHandlerConfig) -> Result<Spawned, String> {
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args);
@@ -600,6 +616,10 @@ fn spawn_process(spec: &SpawnSpec, cfg: &ProcessHandlerConfig) -> Result<Spawned
     }
     cmd.envs(spec.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     cmd.kill_on_drop(true);
+    // SAFETY: default_signals only calls signal, which is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(default_signals);
+    }
 
     let (tx, rx) = mpsc::channel(OUTPUT_QUEUE_CAP);
     let (status_tx, status_rx) = watch::channel(None);
