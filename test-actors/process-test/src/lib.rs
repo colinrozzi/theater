@@ -170,13 +170,7 @@ fn field<'a>(v: &'a Value, name: &str) -> Option<&'a Value> {
 }
 
 fn bytes(v: Option<&Value>) -> Vec<u8> {
-    match v {
-        Some(Value::List { items, .. }) => items
-            .iter()
-            .filter_map(|i| if let Value::U8(b) = i { Some(*b) } else { None })
-            .collect(),
-        _ => Vec::new(),
-    }
+    v.and_then(Value::as_bytes).unwrap_or_default().into_owned()
 }
 
 fn text(v: Option<&Value>) -> String {

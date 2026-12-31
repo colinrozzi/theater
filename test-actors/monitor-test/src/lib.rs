@@ -20,7 +20,6 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
-use alloc::vec::Vec;
 use packr_guest::{export, import, pack_types, GraphValue, Value, ValueType};
 use theater_guest::{filters, State};
 
@@ -79,16 +78,7 @@ fn subject_from_config(config: &Value) -> Option<String> {
     match config {
         Value::Option {
             value: Some(inner), ..
-        } => match inner.as_ref() {
-            Value::List { items, .. } => {
-                let bytes: Vec<u8> = items
-                    .iter()
-                    .filter_map(|v| if let Value::U8(b) = v { Some(*b) } else { None })
-                    .collect();
-                String::from_utf8(bytes).ok()
-            }
-            _ => None,
-        },
+        } => String::from_utf8(inner.as_bytes()?.into_owned()).ok(),
         _ => None,
     }
 }
