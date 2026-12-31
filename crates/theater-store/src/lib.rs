@@ -15,6 +15,10 @@
 //! recorded in its `hash` file on its first write: sha256 for a new store, SHA-1 for one that
 //! already holds SHA-1 content. A store reads refs of either kind. The chain's own refs
 //! (`ContentRef::from_content`) are SHA-1, unchanged.
+//!
+//! **Writes.** A file in a store is whole or not there. Each is written under the store's `tmp/`,
+//! then renamed into place, so no reader sees part of one and a write cut short leaves nothing at
+//! its path.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -22,10 +26,8 @@ use sha1::{Digest, Sha1};
 use sha2::Sha256;
 use std::fs as std_fs;
 use std::future::Future;
-use std::io::Write as StdWrite;
 use std::path::{Path, PathBuf};
 use tokio::fs;
-use tokio::io::AsyncWriteExt;
 use tracing::debug;
 
 /// Base directory for Theater's on-disk state, from `$THEATER_HOME` (or
@@ -51,6 +53,34 @@ fn lower_hex(s: &str, len: usize) -> bool {
     s.len() == len
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+// ── writing a file whole ─────────────────────────────────────────────────────
+
+/// Write `content` to `path`, in the store at `base`, so that `path` only ever holds a whole file:
+/// into `base/tmp/`, then renamed. Not next to `path`, where a label's temp file would be listed
+/// as a label; `tmp/` is in the same store, so on the same filesystem, as a rename needs.
+fn write_whole_sync(base: &Path, path: &Path, content: &[u8]) -> Result<()> {
+    let tmp_dir = base.join("tmp");
+    std_fs::create_dir_all(&tmp_dir).context("Failed to create the store's tmp directory")?;
+    if let Some(parent) = path.parent() {
+        std_fs::create_dir_all(parent).context("Failed to create parent directories")?;
+    }
+
+    let tmp = tmp_dir.join(uuid::Uuid::new_v4().to_string());
+    let written = std_fs::write(&tmp, content).and_then(|()| std_fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std_fs::remove_file(&tmp);
+    }
+    written.with_context(|| format!("Failed to write {:?}", path))
+}
+
+/// `write_whole_sync`, off the async threads. The file is in place when this returns.
+async fn write_whole(base: &Path, path: &Path, content: &[u8]) -> Result<()> {
+    let (base, path, content) = (base.to_owned(), path.to_owned(), content.to_owned());
+    tokio::task::spawn_blocking(move || write_whole_sync(&base, &path, &content))
+        .await
+        .context("The write did not finish")?
 }
 
 /// The hash a store makes content refs with
@@ -223,22 +253,10 @@ impl ContentRef {
     pub async fn store_content(&self, base_path: &Path, content: &[u8]) -> Result<()> {
         let path = self.checked_path(base_path)?;
 
-        // Check if content already exists
-        if !fs::try_exists(&path).await.unwrap_or(false) {
-            // Create parent directories if they don't exist
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)
-                    .await
-                    .context("Failed to create parent directories")?;
-            }
-
-            // Write content to file
-            let mut file = fs::File::create(&path)
-                .await
-                .context("Failed to create content file")?;
-            file.write_all(content)
-                .await
-                .context("Failed to write content")?;
+        // Already there, and whole: one cut short (from before writes were atomic) is written again
+        let len = fs::metadata(&path).await.map(|m| m.len()).ok();
+        if len != Some(content.len() as u64) {
+            write_whole(base_path, &path, content).await?;
             debug!("Stored content with hash: {}", self.hash());
         } else {
             debug!("Content already exists: {}", self.hash());
@@ -251,16 +269,10 @@ impl ContentRef {
     pub fn store_content_sync(&self, base_path: &Path, content: &[u8]) -> Result<()> {
         let path = self.checked_path(base_path)?;
 
-        // Check if content already exists
-        if !std_fs::exists(&path).unwrap_or(false) {
-            // Create parent directories if they don't exist
-            if let Some(parent) = path.parent() {
-                std_fs::create_dir_all(parent).context("Failed to create parent directories")?;
-            }
-
-            // Write content to file synchronously
-            let mut file = std_fs::File::create(&path).context("Failed to create content file")?;
-            file.write_all(content).context("Failed to write content")?;
+        // Already there, and whole: as in `store_content`
+        let len = std_fs::metadata(&path).map(|m| m.len()).ok();
+        if len != Some(content.len() as u64) {
+            write_whole_sync(base_path, &path, content)?;
             debug!("Stored content with hash: {}", self.hash());
         } else {
             debug!("Content already exists: {}", self.hash());
@@ -353,15 +365,8 @@ impl Label {
         // the label file holds the ref, so only a well-formed one is written
         check_content_ref(content_ref.hash())?;
 
-        // Create parent directories if they don't exist
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .await
-                .context("Failed to create label parent directories")?;
-        }
-
         // Write the content ref hash to the label file
-        fs::write(&path, content_ref.hash())
+        write_whole(base_path, &path, content_ref.hash().as_bytes())
             .await
             .context("Failed to write label file")?;
 
@@ -487,10 +492,7 @@ impl ContentStore {
         } else {
             HashAlg::Sha256
         };
-        fs::create_dir_all(&base)
-            .await
-            .context("Failed to create store directory")?;
-        fs::write(&file, alg.name())
+        write_whole(&base, &file, alg.name().as_bytes())
             .await
             .context("Failed to write the store's hash file")?;
         Ok(alg)
@@ -512,8 +514,8 @@ impl ContentStore {
             })
             .unwrap_or(false);
         let alg = if sha1 { HashAlg::Sha1 } else { HashAlg::Sha256 };
-        std_fs::create_dir_all(&base).context("Failed to create store directory")?;
-        std_fs::write(&file, alg.name()).context("Failed to write the store's hash file")?;
+        write_whole_sync(&base, &file, alg.name().as_bytes())
+            .context("Failed to write the store's hash file")?;
         Ok(alg)
     }
 
