@@ -784,7 +784,14 @@ async fn subscribe_to_actor_replies_and_delivers_one_terminal() {
 
 /// A subscription that arrives after the stop decision is refused with the
 /// cause, instead of being added to a chain whose terminal was already sent.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+///
+/// "During teardown" is a window that the actor closes. Once it reports that it
+/// is torn down, the runtime forgets it, so the answer is `NoSuchActor`, and
+/// exits if it was the last actor. So the subscribe must be queued before the
+/// runtime starts on the stop. On a current-thread runtime it always is: nothing
+/// else runs until this test awaits. With more threads, the runtime could finish
+/// the whole teardown between the two sends.
+#[tokio::test(flavor = "current_thread")]
 async fn subscribe_during_teardown_is_already_terminated() {
     let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
     let temp = tempfile::tempdir().expect("temp dir");
@@ -797,9 +804,9 @@ async fn subscribe_during_teardown_is_already_terminated() {
         std::fs::read(wasm_path("state-test", "state_test_actor.wasm")).expect("read subject wasm");
     let subject = spawn_with_parent(&theater_tx, subject_wasm, "t-subject", None).await;
 
-    // Queue the stop and the subscribe back to back. The runtime handles them
-    // in order, and the actor stays registered (as `Stopping`) until its
-    // teardown completes, which is reported by a later command.
+    // Queue the stop and the subscribe with no await between them. The runtime
+    // handles them in order, and the actor stays registered (as `Stopping`)
+    // until its teardown completes, which is reported by a later command.
     let (stop_tx, _stop_rx) = oneshot::channel();
     theater_tx
         .send(TheaterCommand::StopActor {

@@ -1,223 +1,143 @@
-//! Test for the task-manager actor.
+//! Drives the `task-manager` test actor: a `PackInstance` whose state is a list
+//! of records, kept inside the module between calls.
 //!
-//! This test verifies that the task-manager actor works correctly:
-//! - init creates empty state
-//! - add-task creates tasks and returns IDs
-//! - complete-task marks tasks as completed
-//! - list-tasks returns all tasks
+//! - `init` starts with no tasks
+//! - `add-task` returns ids counting from 0
+//! - `complete-task` marks one task, and answers whether there was one
+//! - `list-tasks` returns every task as a record
 
 use std::sync::Arc;
+
 use theater::actor::handle::ActorHandle;
 use theater::actor::store::ActorStore;
 use theater::chain::StateChain;
 use theater::id::TheaterId;
 use theater::messages::TheaterCommand;
-use theater::pack_bridge::{ActorResult, AsyncRuntime, Ctx, PackInstance, Value};
+use theater::pack_bridge::{
+    decode_value, plain_host_fn, CachingPackRuntime, GraphValue, HostImports, PackInstance, Value,
+    WasmEngine,
+};
 use tokio::sync::mpsc;
 use tokio::sync::RwLock as SyncRwLock;
 use tracing::info;
 
-#[tokio::test]
-async fn test_task_manager() {
-    // Initialize tracing for test output
-    let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
+/// The actor's `task` record, as it crosses the boundary.
+#[derive(Debug, PartialEq, GraphValue)]
+#[graph(crate = "packr_abi")]
+struct Task {
+    id: i32,
+    title: String,
+    completed: bool,
+}
 
-    // Load the task-manager actor WASM
+fn task(id: i32, title: &str, completed: bool) -> Task {
+    Task {
+        id,
+        title: title.to_string(),
+        completed,
+    }
+}
+
+/// A `task-manager` instance with its own store, chain and host `log`.
+async fn task_manager() -> PackInstance {
     let wasm_path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../../actors/task-manager/target/wasm32-unknown-unknown/release/task_manager.wasm"
+        "/../../test-actors/task-manager/target/wasm32-unknown-unknown/release/task_manager.wasm"
     );
+    let wasm = std::fs::read(wasm_path).unwrap_or_else(|e| {
+        panic!(
+            "Failed to read task-manager WASM from {wasm_path}: {e}. Build it first: \
+             cd test-actors/task-manager && cargo build --release --target wasm32-unknown-unknown"
+        )
+    });
 
-    let wasm_bytes = match std::fs::read(wasm_path) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            panic!(
-                "Failed to read task-manager WASM from {}: {}. \
-                 Make sure to build it first with: \
-                 cd ../actors/task-manager && cargo build --release",
-                wasm_path, e
-            );
-        }
-    };
-
-    info!("Loaded WASM bytes: {} bytes", wasm_bytes.len());
-
-    // Create the runtime
-    let runtime = AsyncRuntime::new();
-
-    // Create actor store components
     let actor_id = TheaterId::generate();
     let (theater_tx, _theater_rx) = mpsc::unbounded_channel::<TheaterCommand>();
     let (operation_tx, _operation_rx) = mpsc::channel(10);
     let (info_tx, _info_rx) = mpsc::channel(10);
     let (control_tx, _control_rx) = mpsc::channel(10);
-    let chain = Arc::new(SyncRwLock::new(StateChain::new(actor_id.clone())));
-    let actor_handle = ActorHandle::new(operation_tx, info_tx, control_tx);
+    let chain = Arc::new(SyncRwLock::new(StateChain::new(actor_id)));
+    let handle = ActorHandle::new(operation_tx, info_tx, control_tx);
+    let store = ActorStore::new(actor_id, theater_tx, handle, chain);
 
-    let actor_store = ActorStore::new(
-        actor_id.clone(),
-        theater_tx.clone(),
-        actor_handle,
-        chain.clone(),
-        None, // No initial state
+    let mut imports = HostImports::new();
+    imports.define(
+        "theater:simple/self",
+        "log",
+        plain_host_fn(|input: Value| async move {
+            info!("[ACTOR LOG] {input}");
+            Value::Tuple(vec![])
+        }),
     );
 
-    // Create the PackInstance with host functions
-    let result = PackInstance::new(
-        "task-manager",
-        &wasm_bytes,
-        &runtime,
-        actor_store,
-        |builder| {
-            // Register the log host function
-            builder.interface("theater:simple/self")?.func_typed(
-                "log",
-                |_ctx: &mut Ctx<'_, ActorStore>, input: Value| {
-                    // Extract the message from the Value
-                    let msg = match input {
-                        Value::String(s) => s,
-                        _ => format!("{:?}", input),
-                    };
-                    info!("[ACTOR LOG] {}", msg);
-                    // Return unit (empty tuple)
-                    Value::Tuple(vec![])
-                },
-            )?;
-            Ok(())
-        },
-    )
-    .await;
-
-    let mut instance = match result {
-        Ok(inst) => inst,
-        Err(e) => {
-            panic!("Failed to create PackInstance: {}", e);
-        }
-    };
-
-    info!("PackInstance created successfully");
-
-    // Step 1: Call init
-    info!("=== Calling init ===");
-    let result: ActorResult<()> = instance
-        .call_typed("theater:simple/actor.init", None, Value::Tuple(vec![]))
+    let runtime = CachingPackRuntime::new();
+    let wasm = Arc::new(wasm);
+    let (module, _) = runtime.compile_cached(&wasm).await.expect("compile");
+    let instance = runtime
+        .engine()
+        .instantiate(&module, imports)
         .await
-        .expect("init should succeed");
+        .expect("instantiate");
+    PackInstance::new("task-manager", instance, store, wasm)
+}
 
-    info!("init succeeded");
-    assert!(result.state.is_some(), "init should return state");
-    let state = result.state;
-
-    // Step 2: Add first task
-    info!("=== Adding task 'Buy groceries' ===");
-    let result: ActorResult<i32> = instance
-        .call_typed(
-            "theater:simple/task-manager.add-task",
-            state,
-            Value::Tuple(vec![Value::String("Buy groceries".to_string())]),
-        )
+/// Call an export that must succeed, and decode its answer.
+async fn call(actor: &mut PackInstance, function: &str, params: Vec<Value>) -> Value {
+    let bytes = actor
+        .call_function_with_value(function, Value::Tuple(params))
         .await
-        .expect("add-task should succeed");
+        .unwrap_or_else(|e| panic!("{function} failed: {e:#}"));
+    decode_value(&bytes).unwrap_or_else(|e| panic!("{function}'s answer: {e:#}"))
+}
 
-    info!("add-task returned id = {}", result.value);
-    assert_eq!(result.value, 0, "First task should have id 0");
-    let state = result.state;
+async fn add(actor: &mut PackInstance, title: &str) -> Value {
+    let title = Value::String(title.to_string());
+    call(actor, "theater:simple/task-manager.add-task", vec![title]).await
+}
 
-    // Step 3: Add second task
-    info!("=== Adding task 'Walk the dog' ===");
-    let result: ActorResult<i32> = instance
-        .call_typed(
-            "theater:simple/task-manager.add-task",
-            state,
-            Value::Tuple(vec![Value::String("Walk the dog".to_string())]),
-        )
+async fn complete(actor: &mut PackInstance, id: i32) -> Value {
+    let id = Value::S32(id);
+    call(actor, "theater:simple/task-manager.complete-task", vec![id]).await
+}
+
+async fn list(actor: &mut PackInstance) -> Vec<Task> {
+    match call(actor, "theater:simple/task-manager.list-tasks", vec![]).await {
+        Value::List { items, .. } => items
+            .into_iter()
+            .map(|item| Task::try_from(item).expect("a task record"))
+            .collect(),
+        other => panic!("list-tasks should answer a list, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_task_manager() {
+    let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
+    let mut actor = task_manager().await;
+
+    actor
+        .call_function_with_value("theater:simple/actor.init", Value::Tuple(vec![]))
         .await
-        .expect("add-task should succeed");
+        .expect("init");
+    assert_eq!(list(&mut actor).await, vec![]);
 
-    info!("add-task returned id = {}", result.value);
-    assert_eq!(result.value, 1, "Second task should have id 1");
-    let state = result.state;
+    assert_eq!(add(&mut actor, "Buy groceries").await, Value::S32(0));
+    assert_eq!(add(&mut actor, "Walk the dog").await, Value::S32(1));
+    assert_eq!(add(&mut actor, "Write code").await, Value::S32(2));
 
-    // Step 4: Add third task
-    info!("=== Adding task 'Write code' ===");
-    let result: ActorResult<i32> = instance
-        .call_typed(
-            "theater:simple/task-manager.add-task",
-            state,
-            Value::Tuple(vec![Value::String("Write code".to_string())]),
-        )
-        .await
-        .expect("add-task should succeed");
+    assert_eq!(complete(&mut actor, 1).await, Value::Bool(true));
+    assert_eq!(
+        complete(&mut actor, 99).await,
+        Value::Bool(false),
+        "there is no task 99"
+    );
 
-    info!("add-task returned id = {}", result.value);
-    assert_eq!(result.value, 2, "Third task should have id 2");
-    let state = result.state;
-
-    // Step 5: Complete the second task
-    info!("=== Completing task 1 ===");
-    let result: ActorResult<bool> = instance
-        .call_typed(
-            "theater:simple/task-manager.complete-task",
-            state,
-            Value::Tuple(vec![Value::S32(1)]),
-        )
-        .await
-        .expect("complete-task should succeed");
-
-    info!("complete-task returned found = {}", result.value);
-    assert!(result.value, "Task 1 should be found and completed");
-    let state = result.state;
-
-    // Step 6: Try to complete a non-existent task
-    info!("=== Completing task 99 (should not exist) ===");
-    let result: ActorResult<bool> = instance
-        .call_typed(
-            "theater:simple/task-manager.complete-task",
-            state,
-            Value::Tuple(vec![Value::S32(99)]),
-        )
-        .await
-        .expect("complete-task should succeed");
-
-    info!("complete-task returned found = {}", result.value);
-    assert!(!result.value, "Task 99 should not be found");
-    let state = result.state;
-
-    // Step 7: List all tasks
-    info!("=== Listing tasks ===");
-    let result: ActorResult<Vec<u8>> = instance
-        .call_typed(
-            "theater:simple/task-manager.list-tasks",
-            state,
-            Value::Tuple(vec![]),
-        )
-        .await
-        .expect("list-tasks should succeed");
-
-    // Parse the JSON response
-    let tasks_json = String::from_utf8_lossy(&result.value);
-    info!("list-tasks returned: {}", tasks_json);
-
-    // Verify we have 3 tasks
-    let tasks: serde_json::Value =
-        serde_json::from_slice(&result.value).expect("Should parse as JSON");
-
-    let tasks_array = tasks.as_array().expect("Should be an array");
-    assert_eq!(tasks_array.len(), 3, "Should have 3 tasks");
-
-    // Verify task details
-    assert_eq!(tasks_array[0]["id"], 0);
-    assert_eq!(tasks_array[0]["title"], "Buy groceries");
-    assert_eq!(tasks_array[0]["completed"], false);
-
-    assert_eq!(tasks_array[1]["id"], 1);
-    assert_eq!(tasks_array[1]["title"], "Walk the dog");
-    assert_eq!(tasks_array[1]["completed"], true); // This one was completed
-
-    assert_eq!(tasks_array[2]["id"], 2);
-    assert_eq!(tasks_array[2]["title"], "Write code");
-    assert_eq!(tasks_array[2]["completed"], false);
-
-    info!("=== Task manager test passed! ===");
-    info!("Created 3 tasks, completed 1, verified state correctly persisted");
+    assert_eq!(
+        list(&mut actor).await,
+        vec![
+            task(0, "Buy groceries", false),
+            task(1, "Walk the dog", true),
+            task(2, "Write code", false),
+        ]
+    );
 }
