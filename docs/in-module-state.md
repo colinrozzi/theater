@@ -137,8 +137,8 @@ present. One rough edge for the fleet: an actor that derives packr's `GraphValue
 crate directly rather than packr-guest's re-export. Actor recipe:
 
 ```toml
-packr-guest = { version = "0.24", features = ["derive"] }
-packr-abi   = { version = "0.24", default-features = false }
+packr-guest = { version = "0.26", features = ["derive"] }
+packr-abi   = { version = "0.26", default-features = false }
 theater-guest = "0.1"   # until published: git rev of this repo's crates/theater-guest
 ```
 

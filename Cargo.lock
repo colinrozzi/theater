@@ -2060,16 +2060,6 @@ dependencies = [
 
 [[package]]
 name = "packr-abi"
-version = "0.24.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82c9499faec8ce74ea4f264e7a504920124d9c6199b863957a1a38e754a75a78"
-dependencies = [
- "hashbrown 0.14.5",
- "sha2",
-]
-
-[[package]]
-name = "packr-abi"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b9c82e4f178a1db05d5d74e72082e82503d5cb640d6c0d6ff548d45c649350ba"
@@ -2077,6 +2067,16 @@ dependencies = [
  "hashbrown 0.14.5",
  "packr-derive 0.25.1",
  "serde",
+ "sha2",
+]
+
+[[package]]
+name = "packr-abi"
+version = "0.26.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "521459a9a4cfbb4d6f4cca4f5d49d4a7a3a3bbe84bb79bc940ce0dcbad96c50c"
+dependencies = [
+ "hashbrown 0.14.5",
  "sha2",
 ]
 
@@ -2095,17 +2095,6 @@ dependencies = [
 
 [[package]]
 name = "packr-derive"
-version = "0.24.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dcfac1b691c57f777cbc76ff7b9568a16adaeed762e05159af7eeff498a4212b"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.117",
-]
-
-[[package]]
-name = "packr-derive"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c13d89707709e61f1b0705e08c89827db219833f282d57e9032cca1a0b149c4"
@@ -2116,24 +2105,35 @@ dependencies = [
 ]
 
 [[package]]
-name = "packr-guest"
-version = "0.24.0"
+name = "packr-derive"
+version = "0.26.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3df02961941b03820f34e9de534330053411950d2e8394102070da15d3466ee3"
+checksum = "3b67304ad6464d38f4490a6f47980ca6cccd11dc9034677f1c71e5495f6a45ee"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.117",
+]
+
+[[package]]
+name = "packr-guest"
+version = "0.26.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f736c6f24363b047fccc2ec7df53a03a8a834209d8121f62b5843009af54933f"
 dependencies = [
  "dlmalloc",
- "packr-abi 0.24.2",
- "packr-derive 0.24.2",
+ "packr-abi 0.26.0",
+ "packr-derive 0.26.0",
  "packr-guest-macros",
 ]
 
 [[package]]
 name = "packr-guest-macros"
-version = "0.24.0"
+version = "0.26.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "05192b88d8ad3621744e6604e6a4276f47617f13816f84d48dd2bc0d9e99b340"
+checksum = "9ef24538dfa317ca63e3d596ec3dc4badd0c027cfbfa25a895f54041ce8cc691"
 dependencies = [
- "packr-abi 0.24.2",
+ "packr-abi 0.26.0",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
