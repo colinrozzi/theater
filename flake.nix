@@ -113,6 +113,54 @@
           cargoDocExtraArgs = "--workspace --no-deps";
         });
 
+        # What a CI job's cargo commands compile that isn't this repo's: every dependency, built by
+        # those same commands over empty crates. It changes with the Cargo.tomls, Cargo.lock and
+        # the toolchain, not with the code. `nix develop .#ci-NAME` has it as $CI_DEPS, and
+        # tools/ci-cargo.sh puts it in target/.
+        manifests = pkgs.lib.fileset.toSource {
+          root = ./.;
+          fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./crates ];
+        };
+        # It's built in the dev shell's environment, so a build script finds nothing changed there.
+        ciDeps = name: commands: self.devShells.${system}.default.overrideAttrs (old: {
+          name = "theater-ci-deps-${name}";
+          src = craneLib.mkDummySrc { src = manifests; };
+          nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.zstd ];
+          vendor = craneLib.vendorCargoDeps { src = manifests; };
+          phases = [ "unpackPhase" "buildPhase" "installPhase" ];
+          buildPhase = ''
+            # (no runHook: the shell has crane's hooks, for its own builds)
+            # A build script can name a file by its path here, and cargo then looks whether it is
+            # still there: so target/ is made where it stays
+            export CARGO_HOME=$PWD/cargo-home CARGO_TARGET_DIR=$out/target
+            mkdir -p $CARGO_HOME
+            cp $vendor/config.toml $CARGO_HOME/
+            ${commands}
+          '';
+          installPhase = ''
+            cp $vendor/config.toml $out/
+            # without what the empty crates made
+            find $out/target \( -name 'theater*' -o -name 'libtheater*' \) -prune -exec rm -rf {} +
+            tar -C $out/target -c . | zstd -T0 -10 -o $out/target.tar.zst
+            find $out/target -type f -not -path "*/build/*/out/*" -delete
+            find $out/target -type d -empty -delete
+          '';
+        });
+        ciJobs = {
+          test = ciDeps "test" ''
+            cargo check --locked --workspace
+            cargo test --locked --workspace --lib --no-run
+          '';
+          coverage = ciDeps "coverage" ''
+            cargo llvm-cov --locked --no-report --workspace --lib
+            find $out/target -name '*.profraw' -delete # what running the empty tests recorded
+          '';
+          release = ciDeps "release" "cargo build --locked -p theater-cli --release";
+        };
+        ciShell = deps: self.devShells.${system}.default.overrideAttrs (old: {
+          nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.zstd ];
+          CI_DEPS = "${deps}";
+        });
       in
       {
         # Checks run by `nix flake check`
@@ -344,5 +392,10 @@
             echo ""
           '';
         };
+
+        # The dev shell, and a CI job's dependencies, compiled
+        devShells.ci-test = ciShell ciJobs.test;
+        devShells.ci-coverage = ciShell ciJobs.coverage;
+        devShells.ci-release = ciShell ciJobs.release;
       });
 }

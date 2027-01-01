@@ -17,9 +17,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: DeterminateSystems/nix-installer-action@main
-
-      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - uses: ./.github/actions/nix
+        with:
+          cache-password: ${{ secrets.NIX_CACHE_PASSWORD }}
 
       - name: Cargo.lock is up to date
         # --locked fails if Cargo.lock is stale, so a dep added to a Cargo.toml
@@ -28,10 +28,10 @@ jobs:
         run: nix develop --command cargo metadata --format-version 1 --locked > /dev/null
 
       - name: Check
-        run: nix develop --command cargo check --workspace
+        run: nix develop .#ci-test --command tools/ci-cargo.sh check --workspace
 
       - name: Clippy
-        run: nix develop --command cargo clippy --workspace -- -D warnings
+        run: nix develop .#ci-test --command tools/ci-cargo.sh clippy --workspace -- -D warnings
 
       - name: Format
         run: nix develop --command cargo fmt --all -- --check
@@ -42,12 +42,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: DeterminateSystems/nix-installer-action@main
-
-      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - uses: ./.github/actions/nix
+        with:
+          cache-password: ${{ secrets.NIX_CACHE_PASSWORD }}
 
       - name: Unit tests
-        run: nix develop --command cargo test --workspace --lib
+        run: nix develop .#ci-test --command tools/ci-cargo.sh test --workspace --lib
 
       - name: Build test actors
         run: |
@@ -64,7 +64,7 @@ jobs:
       - name: Integration tests
         # Every file in every crate's tests/. Don't name them one by one: a file
         # left off such a list stops compiling and nobody sees it.
-        run: nix develop --command cargo test --workspace --test '*'
+        run: nix develop .#ci-test --command tools/ci-cargo.sh test --workspace --test '*'
 
   coverage:
     name: Coverage
@@ -72,9 +72,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: DeterminateSystems/nix-installer-action@main
-
-      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - uses: ./.github/actions/nix
+        with:
+          cache-password: ${{ secrets.NIX_CACHE_PASSWORD }}
 
       - name: Build test actors
         run: |
@@ -90,9 +90,8 @@ jobs:
 
       - name: Generate coverage (lib + integration + handler integration)
         run: |
-          nix develop --command bash -c '
-            cargo llvm-cov clean --workspace
-            cargo llvm-cov --no-report --workspace --lib --test "*"
+          nix develop .#ci-coverage --command bash -c '
+            tools/ci-cargo.sh llvm-cov --no-report --workspace --lib --test "*"
             cargo llvm-cov report --lcov --output-path lcov.info
             echo "=== Coverage summary ==="
             cargo llvm-cov report --summary-only
@@ -149,11 +148,12 @@ jobs:
       ACTOR_WASM: test-actors/state-test/target/wasm32-unknown-unknown/release/state_test_actor.wasm
     steps:
       - uses: actions/checkout@v4
-      - uses: DeterminateSystems/nix-installer-action@main
-      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - uses: ./.github/actions/nix
+        with:
+          cache-password: ${{ secrets.NIX_CACHE_PASSWORD }}
 
       - name: Build the theater CLI
-        run: nix develop --command cargo build -p theater-cli --release
+        run: nix develop .#ci-release --command tools/ci-cargo.sh build -p theater-cli --release
 
       - name: theater build --release (plain build + verify-in-build)
         run: |
