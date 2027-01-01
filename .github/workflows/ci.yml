@@ -14,6 +14,13 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5, 6]
+    permissions:
+      contents: read
+      statuses: write
     steps:
       - uses: actions/checkout@v4
 
@@ -38,7 +45,14 @@ jobs:
 
       - name: Integration tests
         timeout-minutes: 10
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          (while sleep 4; do echo "MEASURE $(date +%T) disk $(df -m --output=avail / | tail -1) MB free, $(free -m | awk '/Mem:/{print $7}') MiB mem, swap $(free -m | awk '/Swap:/{print $3}'), load $(cut -d' ' -f1 /proc/loadavg), $(ps -eo comm --sort=-rss | sed -n 2p)"; done) &
+          (while sleep 8; do
+            at="$(date +%T) $(free -m | awk '/Mem:/{print $7}')MiB load $(cut -d' ' -f1 /proc/loadavg) $(ps -eo rss,comm --sort=-rss | sed -n 2p | tr -s ' ') | $(grep -a 'Running ' target/ci-log | tail -1 | grep -o 'tests/[a-z_]*') | $(grep -a '^test ' target/ci-log | tail -1 | cut -c1-60)"
+            echo "MEASURE $at"
+            curl -s -o /dev/null -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/statuses/$SHA" -d "$(jq -n --arg d "${at:0:139}" '{state:"success",context:"measure-${{ matrix.n }}",description:$d}')" || true
+          done) &
           nix develop .#ci-test --command tools/ci-cargo.sh test --workspace --test '*'
 
