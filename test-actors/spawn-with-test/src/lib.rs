@@ -57,6 +57,9 @@ pack_types! {
             spawn-with: func(manifest: string, init-state: option<value>, wasm-bytes: option<list<u8>>, options: spawn-options) -> result<string, runtime-error>,
             kill-actor: func(id: string) -> result<_, runtime-error>,
         }
+        theater:simple/rpc {
+            call: func(actor-id: string, function: string, params: value, options: value) -> value,
+        }
     }
     exports {
         theater:simple/actor.init: func(config: value) -> result<_, string>,
@@ -65,6 +68,8 @@ pack_types! {
         // `watch`: "none", "everything" or "end".
         theater:simple/spawn-with-test.spawn: func(manifest: string, mode: string, wasm: option<list<u8>>, watch: string, wait: bool) -> result<string, string>,
         theater:simple/spawn-with-test.kill: func(id: string) -> result<string, string>,
+        // Spawns a child without waiting for it, and calls it at once.
+        theater:simple/spawn-with-test.spawn-and-call: func(manifest: string, wasm: option<list<u8>>) -> result<string, string>,
         // How many events it has been handed, and the nth one's data.
         theater:simple/spawn-with-test.count: func() -> result<u32, string>,
         theater:simple/spawn-with-test.event: func(n: u32) -> result<list<u8>, string>,
@@ -82,6 +87,9 @@ fn spawn_with(manifest: String, init_state: Value, wasm: Value, options: Value) 
 
 #[import(module = "theater:simple/runtime", name = "kill-actor")]
 fn kill_actor(id: String) -> Value;
+
+#[import(module = "theater:simple/rpc", name = "call")]
+fn rpc_call(id: String, function: String, params: Value, options: Value) -> Value;
 
 static EVENTS: StateCell<Vec<Vec<u8>>> = StateCell::new();
 
@@ -146,6 +154,10 @@ fn handle_actor_event(_subject: String, _event_type: String, data: Vec<u8>) -> V
 
 #[export(name = "theater:simple/spawn-with-test.spawn")]
 fn spawn(manifest: String, mode: String, wasm: Value, watch: String, wait: bool) -> Value {
+    child(manifest, mode, wasm, watch, wait)
+}
+
+fn child(manifest: String, mode: String, wasm: Value, watch: String, wait: bool) -> Value {
     let filter = match watch.as_str() {
         "everything" => Some(filters::everything()),
         "end" => Some(filters::terminations()),
@@ -170,6 +182,27 @@ fn spawn(manifest: String, mode: String, wasm: Value, watch: String, wait: bool)
                 ),
                 (String::from("wait"), Value::Bool(wait)),
             ],
+        },
+    ))
+}
+
+#[export(name = "theater:simple/spawn-with-test.spawn-and-call")]
+fn spawn_and_call(manifest: String, wasm: Value) -> Value {
+    let spawned = child(manifest, String::new(), wasm, String::from("none"), false);
+    let id = match &spawned {
+        Value::Result { value: Ok(id), .. } => match id.as_ref() {
+            Value::String(id) => id.clone(),
+            _ => return spawned,
+        },
+        _ => return spawned,
+    };
+    host_answer(rpc_call(
+        id,
+        String::from("theater:simple/spawn-with-test.count"),
+        Value::Tuple(vec![]),
+        Value::Option {
+            inner_type: ValueType::String,
+            value: None,
         },
     ))
 }

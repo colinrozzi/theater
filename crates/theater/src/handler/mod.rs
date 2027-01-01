@@ -33,17 +33,17 @@ pub type MonitorFn = dyn Fn(TheaterId, Pattern) -> Pin<Box<dyn Future<Output = R
 /// fills this in, so an actor without one can't be given a watch another way.
 /// Handlers register in any order: keep the clone, and read it when called.
 #[derive(Clone, Default)]
-pub struct MonitorSlot(Arc<OnceLock<Box<MonitorFn>>>);
+pub struct MonitorSlot(Arc<OnceLock<Arc<MonitorFn>>>);
 
 impl MonitorSlot {
     /// Says how this actor watches another. Only the first call counts.
     pub fn set(&self, monitor: Box<MonitorFn>) {
-        let _ = self.0.set(monitor);
+        let _ = self.0.set(monitor.into());
     }
 
     /// `None` if the actor has no lifecycle handler.
-    pub fn get(&self) -> Option<&MonitorFn> {
-        self.0.get().map(|m| m.as_ref())
+    pub fn get(&self) -> Option<Arc<MonitorFn>> {
+        self.0.get().cloned()
     }
 }
 

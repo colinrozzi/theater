@@ -36,11 +36,12 @@
 use serde::{Deserialize, Serialize};
 use theater::actor::handle::ActorHandle;
 use theater::actor::runtime::ActorRuntimeError;
+use theater::actor::types::ActorError;
 use theater::chain::ChainEvent;
 use theater::config::permissions::RuntimePermissions;
 use theater::events::lifecycle::{ActorLifecycleEvent, TerminationCause};
 use theater::events::{decode_chain_event_payload, ChainEventPayload};
-use theater::handler::{Handler, HandlerContext, SharedActorInstance};
+use theater::handler::{Handler, HandlerContext, MonitorFn, SharedActorInstance};
 use theater::messages::{default_init_state, TheaterCommand};
 use theater::shutdown::ShutdownReceiver;
 use theater::utils::{resolve_reference, resolve_reference_cached, ResourceCache};
@@ -753,49 +754,22 @@ impl Handler for RuntimeHandler {
                         .await?;
                         let init_state = resolve_init_state(args.init_state, &manifest);
 
-                        // Set up, watch, then init: the chain is empty until
-                        // init is called, so the watch misses nothing.
-                        let (response_tx, response_rx) = oneshot::channel();
-                        theater_tx
-                            .send(TheaterCommand::SetupActor {
-                                wasm_bytes,
-                                name: Some(manifest.name.clone()),
-                                manifest: Some(manifest),
-                                init_state: default_init_state(),
-                                response_tx,
-                                subscription_tx: None,
-                                parent_id: Some(id),
-                            })
-                            .map_err(|_| RuntimeError::RuntimeUnavailable)?;
-                        let child = response_rx
-                            .await
-                            .map_err(|_| RuntimeError::RuntimeUnavailable)?
-                            .map_err(|e| RuntimeError::SpawnFailed(SpawnFailure::from(e)))?;
-
-                        // Anything with the grant may stop it already.
-                        let stopped = |why: String| {
-                            RuntimeError::SpawnFailed(SpawnFailure::ChildStopped(format!(
-                                "actor {child} was stopped before its init: {why}"
-                            )))
-                        };
-                        if let Some((monitor, filter)) = watch {
-                            monitor(child, filter).await.map_err(stopped)?;
-                        }
-                        let (handle_tx, handle_rx) = oneshot::channel();
-                        theater_tx
-                            .send(TheaterCommand::GetActorHandle {
-                                actor_id: child,
-                                response_tx: handle_tx,
-                            })
-                            .map_err(|_| RuntimeError::RuntimeUnavailable)?;
-                        let handle = handle_rx
-                            .await
-                            .map_err(|_| RuntimeError::RuntimeUnavailable)?
-                            .ok_or_else(|| stopped("it is gone".into()))?;
-
-                        children.lock().unwrap().insert(child);
+                        // In a task of its own, so that it's done to the end
+                        // even if the caller is killed meanwhile: a child that
+                        // was set up gets its init.
+                        let (child, init) = tokio::spawn(set_up_and_init(
+                            theater_tx,
+                            children.clone(),
+                            id,
+                            manifest,
+                            wasm_bytes,
+                            init_state,
+                            watch,
+                        ))
+                        .await
+                        .map_err(|e| RuntimeError::Internal(e.to_string()))??;
                         if args.wait {
-                            if let Err(e) = handle.init(child, init_state).await {
+                            if let Err(e) = init.await {
                                 children.lock().unwrap().remove(&child);
                                 return Err(Value::from(RuntimeError::SpawnFailed(
                                     SpawnFailure::InitFailed(e.to_string()),
@@ -805,7 +779,7 @@ impl Handler for RuntimeHandler {
                             // An init that fails ends the child, which is how
                             // the caller hears, if it watches.
                             tokio::spawn(async move {
-                                if let Err(e) = handle.init(child, init_state).await {
+                                if let Err(e) = init.await {
                                     error!("Actor {} init failed: {}", child, e);
                                 }
                             });
@@ -1241,6 +1215,79 @@ fn parse_target(input: Value) -> Result<TheaterId, Value> {
             "expected actor id string".to_string(),
         ))),
     }
+}
+
+/// Set a child up, watch it, then call its init: its chain is empty until then,
+/// so the watch misses nothing. Once this returns, init is first in the child's
+/// queue, whoever calls it next. What it returns is the child, and init's result
+/// to come.
+async fn set_up_and_init(
+    theater_tx: mpsc::UnboundedSender<TheaterCommand>,
+    children: Children,
+    parent: TheaterId,
+    manifest: ManifestConfig,
+    wasm_bytes: Vec<u8>,
+    init_state: Value,
+    watch: Option<(Arc<MonitorFn>, Pattern)>,
+) -> Result<
+    (
+        TheaterId,
+        impl Future<Output = Result<Value, ActorError>> + Send,
+    ),
+    RuntimeError,
+> {
+    let (response_tx, response_rx) = oneshot::channel();
+    theater_tx
+        .send(TheaterCommand::SetupActor {
+            wasm_bytes,
+            name: Some(manifest.name.clone()),
+            manifest: Some(manifest),
+            init_state: default_init_state(),
+            response_tx,
+            subscription_tx: None,
+            parent_id: Some(parent),
+        })
+        .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+    let child = response_rx
+        .await
+        .map_err(|_| RuntimeError::RuntimeUnavailable)?
+        .map_err(|e| RuntimeError::SpawnFailed(SpawnFailure::from(e)))?;
+
+    // Anything with the grant may stop it already.
+    let stopped = |why: String| {
+        RuntimeError::SpawnFailed(SpawnFailure::ChildStopped(format!(
+            "actor {child} was stopped before its init: {why}"
+        )))
+    };
+    if let Some((monitor, filter)) = watch {
+        if let Err(why) = monitor(child, filter).await {
+            // The child is gone, or the caller is: then it goes too, as it
+            // would wait for an init for good.
+            let (response_tx, _) = oneshot::channel();
+            let _ = theater_tx.send(TheaterCommand::TerminateActor {
+                actor_id: child,
+                response_tx,
+            });
+            return Err(stopped(why));
+        }
+    }
+    let (handle_tx, handle_rx) = oneshot::channel();
+    theater_tx
+        .send(TheaterCommand::GetActorHandle {
+            actor_id: child,
+            response_tx: handle_tx,
+        })
+        .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+    let handle = handle_rx
+        .await
+        .map_err(|_| RuntimeError::RuntimeUnavailable)?
+        .ok_or_else(|| stopped("it is gone".into()))?;
+    let init = handle
+        .init(child, init_state)
+        .await
+        .map_err(|e| stopped(e.to_string()))?;
+    children.lock().unwrap().insert(child);
+    Ok((child, init))
 }
 
 /// `spawn-with`'s arguments.

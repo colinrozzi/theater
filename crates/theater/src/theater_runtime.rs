@@ -1077,7 +1077,11 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
             // Fire-and-forget: the init task detaches (dropping the handle does not
             // cancel it on the native driver), so response_tx fires from inside it.
             let _init_task = self.executor.spawn(Box::pin(async move {
-                match actor_handle.init(actor_id, init_state).await {
+                let result = match actor_handle.init(actor_id, init_state).await {
+                    Ok(result) => result.await,
+                    Err(e) => Err(e),
+                };
+                match result {
                     Ok(_) => {
                         debug!("Actor {} init completed", actor_id);
                         let _ = response_tx.send(Ok(actor_id));

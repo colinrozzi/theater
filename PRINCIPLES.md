@@ -90,12 +90,13 @@ error under it. That's there for an actor that wants it, not something every hos
 needs. What the actor started ends with the actor: a connect still under way is dropped and
 its socket closed.
 
-*Colin, 2027-01-01 (ticket t-ffb054d601ce), which changes what stood here before, that
-nothing an actor waits for on the network should hold up its other callers. The async
-connector: Colin, 2026-12-30: "I'm happy with an async connector" (tickets t-a5909d and
-t-6bf7ce); its shape was decided in building, ticket t-6bf7ce. `spawn-with`, one function
-with options beside `spawn`, and `spawn` unchanged as a new signature would break every
-built actor that imports it: decided in building, ticket t-ffb054d601ce.*
+*The goal, and that an actor may wait: Colin, 2027-01-01, in the words above (ticket
+t-ffb054d601ce). That changes what stood here before, that nothing an actor waits for on the
+network should hold up its other callers. The rules under "So" were decided in building, same
+ticket. The async connector: Colin, 2026-12-30: "I'm happy with an async connector" (tickets
+t-a5909d and t-6bf7ce); its shape was decided in building, ticket t-6bf7ce. `spawn-with`, one
+function with options beside `spawn`, and `spawn` unchanged as a new signature would break
+every built actor that imports it: decided in building, ticket t-ffb054d601ce.*
 
 ## A file in the store is whole or not there
 

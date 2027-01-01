@@ -3,6 +3,7 @@
 //! This module provides the `ActorHandle` type, which serves as the primary interface
 //! for interacting with actors in the Theater system.
 
+use std::future::Future;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -29,6 +30,37 @@ use super::types::{ActorControl, ActorInfo};
 /// warning naming the spinning actor) instead of the actor silently never
 /// becoming ready. It does not change init's success/failure semantics.
 const INIT_WATCHDOG_WARN_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Waits for a queued call's answer.
+async fn call_answer(
+    answer: oneshot::Receiver<Result<Vec<u8>, ActorError>>,
+) -> Result<Value, ActorError> {
+    match timeout(DEFAULT_OPERATION_TIMEOUT, answer).await {
+        Ok(result) => match result {
+            Ok(inner) => {
+                let result_bytes = inner?;
+                if result_bytes.is_empty() {
+                    Ok(pack_bridge::Value::Tuple(vec![]))
+                } else {
+                    pack_bridge::decode_value(&result_bytes).map_err(|e| {
+                        error!("Failed to decode result: {}", e);
+                        ActorError::SerializationError
+                    })
+                }
+            }
+            Err(e) => {
+                error!("Channel closed while waiting for response: {:?}", e);
+                Err(ActorError::ChannelClosed)
+            }
+        },
+        Err(_) => {
+            error!("Operation timed out after {:?}", DEFAULT_OPERATION_TIMEOUT);
+            Err(ActorError::OperationTimeout(
+                DEFAULT_OPERATION_TIMEOUT.as_secs(),
+            ))
+        }
+    }
+}
 
 /// # ActorHandle
 ///
@@ -69,34 +101,45 @@ impl ActorHandle {
     }
 
     /// Starts a set-up actor: calls its `theater:simple/actor.init` with
-    /// `init_state`, from which it builds its in-module state, and waits for it.
-    /// An init that fails ends the actor.
-    pub async fn init(&self, actor_id: TheaterId, init_state: Value) -> Result<Value, ActorError> {
+    /// `init_state`, from which it builds its in-module state. Once this
+    /// returns, the call is queued, ahead of any that come later; what it
+    /// returns is init's result, to wait for or not. An init that fails ends
+    /// the actor.
+    pub async fn init(
+        &self,
+        actor_id: TheaterId,
+        init_state: Value,
+    ) -> Result<impl Future<Output = Result<Value, ActorError>> + Send + 'static, ActorError> {
         let started = Instant::now();
-        let init = self.call_function("theater:simple/actor.init".to_string(), init_state);
-        tokio::pin!(init);
+        let answer = self
+            .queue_call("theater:simple/actor.init".to_string(), &init_state)
+            .await?;
+        Ok(async move {
+            let init = call_answer(answer);
+            tokio::pin!(init);
 
-        // Warn periodically while init has not returned. A normal init never
-        // trips the timer.
-        let mut watchdog = tokio::time::interval(INIT_WATCHDOG_WARN_INTERVAL);
-        watchdog.tick().await; // first tick is immediate; discard it
-        loop {
-            tokio::select! {
-                result = &mut init => return result,
-                _ = watchdog.tick() => {
-                    warn!(
-                        phase = "runtime.init",
-                        actor_id = %actor_id,
-                        elapsed_ms = started.elapsed().as_millis() as u64,
-                        "actor.init has not returned after {}s and the actor is not yet \
-                         serving — the guest may be spinning or thrashing in its entry/init \
-                         (e.g. a runaway composite_abi decode or bundled-allocator growth); \
-                         check for a runaway init",
-                        started.elapsed().as_secs(),
-                    );
+            // Warn periodically while init has not returned. A normal init never
+            // trips the timer.
+            let mut watchdog = tokio::time::interval(INIT_WATCHDOG_WARN_INTERVAL);
+            watchdog.tick().await; // first tick is immediate; discard it
+            loop {
+                tokio::select! {
+                    result = &mut init => return result,
+                    _ = watchdog.tick() => {
+                        warn!(
+                            phase = "runtime.init",
+                            actor_id = %actor_id,
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            "actor.init has not returned after {}s and the actor is not yet \
+                             serving — the guest may be spinning or thrashing in its entry/init \
+                             (e.g. a runaway composite_abi decode or bundled-allocator growth); \
+                             check for a runaway init",
+                            started.elapsed().as_secs(),
+                        );
+                    }
                 }
             }
-        }
+        })
     }
 
     /// Calls a function on the actor with Pack-native Value params and return.
@@ -111,9 +154,18 @@ impl ActorHandle {
     /// * `Ok(Value)` - The return value from the function call as a Pack `Value`.
     /// * `Err(ActorError)` - An error occurred during the function call.
     pub async fn call_function(&self, name: String, params: Value) -> Result<Value, ActorError> {
+        call_answer(self.queue_call(name, &params).await?).await
+    }
+
+    /// Puts a call on the actor's queue. Its answer comes on the receiver.
+    async fn queue_call(
+        &self,
+        name: String,
+        params: &Value,
+    ) -> Result<oneshot::Receiver<Result<Vec<u8>, ActorError>>, ActorError> {
         let (tx, rx) = oneshot::channel();
 
-        let params_bytes = pack_bridge::encode_value(&params).map_err(|e| {
+        let params_bytes = pack_bridge::encode_value(params).map_err(|e| {
             error!("Failed to encode params: {}", e);
             ActorError::SerializationError
         })?;
@@ -133,31 +185,7 @@ impl ActorHandle {
                 ActorError::ChannelClosed
             })?;
 
-        match timeout(DEFAULT_OPERATION_TIMEOUT, rx).await {
-            Ok(result) => match result {
-                Ok(inner) => {
-                    let result_bytes = inner?;
-                    if result_bytes.is_empty() {
-                        Ok(pack_bridge::Value::Tuple(vec![]))
-                    } else {
-                        pack_bridge::decode_value(&result_bytes).map_err(|e| {
-                            error!("Failed to decode result: {}", e);
-                            ActorError::SerializationError
-                        })
-                    }
-                }
-                Err(e) => {
-                    error!("Channel closed while waiting for response: {:?}", e);
-                    Err(ActorError::ChannelClosed)
-                }
-            },
-            Err(_) => {
-                error!("Operation timed out after {:?}", DEFAULT_OPERATION_TIMEOUT);
-                Err(ActorError::OperationTimeout(
-                    DEFAULT_OPERATION_TIMEOUT.as_secs(),
-                ))
-            }
-        }
+        Ok(rx)
     }
 
     /// Call a function with pre-encoded Pack ABI params, discarding the return value.

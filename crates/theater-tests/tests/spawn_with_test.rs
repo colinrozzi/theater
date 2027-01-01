@@ -14,10 +14,12 @@ use theater::events::lifecycle::{ActorLifecycleEvent, TerminationCause};
 use theater::events::wasm::WasmEventData;
 use theater::events::{decode_chain_event_payload, ChainEventPayload};
 use theater::handler::HandlerRegistry;
+use theater::id::TheaterId;
 use theater::messages::{default_init_state, TheaterCommand};
 use theater::pack_bridge::{Value, ValueType};
 use theater::utils::ResourceCache;
 use theater_handler_lifecycle::LifecycleHandler;
+use theater_handler_rpc::RpcHandler;
 use theater_handler_runtime::{RuntimeHandler, RuntimeHostConfig};
 use theater_handler_self::{SelfHandler, SelfHostConfig};
 use theater_handler_tcp::{TcpHandler, TcpHandlerConfig};
@@ -47,6 +49,8 @@ fn wasm() -> Vec<u8> {
 }
 
 struct Spawner {
+    id: TheaterId,
+    commands: mpsc::UnboundedSender<TheaterCommand>,
     handle: ActorHandle,
     /// Where the manifest it gives each child is.
     manifest: tempfile::NamedTempFile,
@@ -65,9 +69,17 @@ async fn spawner() -> Spawner {
 }
 
 async fn spawner_with(grant: RuntimePermissions, handlers: Vec<HandlerConfig>) -> Spawner {
+    spawner_in(runtime(), grant, handlers).await
+}
+
+/// A runtime, by where its commands go. It ends with its last actor.
+fn runtime() -> mpsc::UnboundedSender<TheaterCommand> {
     let (tx, rx) = mpsc::unbounded_channel::<TheaterCommand>();
     let mut registry = HandlerRegistry::new();
-    registry.register(SelfHandler::new(SelfHostConfig {}, tx.clone(), None));
+    // One of the logs is a line of 5 MiB, which cargo prints if the test fails,
+    // and GitHub's runner hangs on.
+    let quiet = SelfHandler::new(SelfHostConfig {}, tx.clone(), None).with_show_logs(false);
+    registry.register(quiet);
     // Before the lifecycle handler, whose watch it uses: the order is the host's.
     registry.register(RuntimeHandler::new(RuntimeHostConfig {}, None));
     registry.register(LifecycleHandler::new(tx.clone()));
@@ -75,6 +87,7 @@ async fn spawner_with(grant: RuntimePermissions, handlers: Vec<HandlerConfig>) -
         connect_timeout_secs: Some(CONNECT_DEADLINE_SECS),
         ..Default::default()
     }));
+    registry.register(RpcHandler::new(tx.clone()));
     let commands = tx.clone();
     tokio::spawn(async move {
         theater::theater_runtime::TheaterRuntime::new(
@@ -89,6 +102,14 @@ async fn spawner_with(grant: RuntimePermissions, handlers: Vec<HandlerConfig>) -
         .run()
         .await
     });
+    tx
+}
+
+async fn spawner_in(
+    tx: mpsc::UnboundedSender<TheaterCommand>,
+    grant: RuntimePermissions,
+    handlers: Vec<HandlerConfig>,
+) -> Spawner {
     let (spawn_tx, spawn_rx) = oneshot::channel();
     tx.send(TheaterCommand::SpawnActor {
         wasm_bytes: wasm(),
@@ -123,6 +144,8 @@ async fn spawner_with(grant: RuntimePermissions, handlers: Vec<HandlerConfig>) -
     let manifest = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(&manifest, CHILD).unwrap();
     Spawner {
+        id,
+        commands: tx,
         handle: handle_rx.await.unwrap().expect("the spawner runs"),
         manifest,
     }
@@ -154,6 +177,27 @@ impl Spawner {
             Value::String(id) => Ok(id),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// The actors that run beside the spawner.
+    async fn others(&self) -> Vec<(TheaterId, ActorHandle)> {
+        let (response_tx, response_rx) = oneshot::channel();
+        let ask = TheaterCommand::GetActors { response_tx };
+        self.commands.send(ask).unwrap();
+        let actors = response_rx.await.unwrap().unwrap();
+        let mut others = vec![];
+        for (id, ..) in actors.into_iter().filter(|(id, ..)| *id != self.id) {
+            let (response_tx, response_rx) = oneshot::channel();
+            let ask = TheaterCommand::GetActorHandle {
+                actor_id: id,
+                response_tx,
+            };
+            self.commands.send(ask).unwrap();
+            if let Some(handle) = response_rx.await.unwrap() {
+                others.push((id, handle));
+            }
+        }
+        others
     }
 
     async fn kill(&self, id: &str) -> Result<Value, String> {
@@ -237,6 +281,58 @@ async fn the_first_event_is_the_call_of_init() {
             matches!(cause(&end), Some(TerminationCause::Killed)),
             "{end:?}"
         );
+    }
+}
+
+/// Whoever has the id can call the child, and is served after its init. On one thread, where a task that
+/// was only scheduled to call init would come second.
+#[tokio::test]
+async fn a_call_right_after_the_answer_comes_after_init() {
+    let spawner = spawner().await;
+    let args = vec![
+        Value::String(spawner.manifest.path().to_string_lossy().into()),
+        Value::Option {
+            inner_type: ValueType::List(Box::new(ValueType::U8)),
+            value: Some(Box::new(Value::Bytes(wasm()))),
+        },
+    ];
+    let called = spawner.call("spawn-and-call", args).await;
+    assert!(matches!(called, Ok(Value::String(_))), "{called:?}");
+}
+
+/// A spawner killed at any point of the call leaves no child without its init:
+/// one that isn't there, or one that answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_spawner_killed_meanwhile_leaves_no_child_without_init() {
+    let grant = RuntimePermissions {
+        children: true,
+        ..Default::default()
+    };
+    // it keeps the runtime up
+    let first = spawner().await;
+    for round in 0..50 {
+        let spawner = spawner_in(first.commands.clone(), grant.clone(), vec![]).await;
+        let watch = if round % 2 == 0 { "everything" } else { "none" };
+        let killed_late = async {
+            tokio::time::sleep(Duration::from_millis(round)).await;
+            let (response_tx, response_rx) = oneshot::channel();
+            let kill = TheaterCommand::TerminateActor {
+                actor_id: spawner.id,
+                response_tx,
+            };
+            spawner.commands.send(kill).unwrap();
+            let _ = response_rx.await;
+        };
+        let _ = tokio::join!(spawner.spawn("", watch, false), killed_late);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for (child, handle) in spawner.others().await {
+            let count = "theater:simple/spawn-with-test.count".to_string();
+            let answer = timeout(SOON, handle.call_function(count, Value::Tuple(vec![]))).await;
+            assert!(
+                matches!(answer, Ok(Ok(_))),
+                "round {round}, {child}: {answer:?}"
+            );
+        }
     }
 }
 
@@ -353,7 +449,7 @@ async fn refused_without_the_grant_or_a_lifecycle_handler() {
         children,
         vec![HandlerConfig::new(
             "lifecycle",
-            &std::collections::BTreeMap::from([("deny", true)]),
+            std::collections::BTreeMap::from([("deny", true)]),
         )],
     )
     .await;
