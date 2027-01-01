@@ -1317,7 +1317,8 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
     /// `parent_permissions` and `templates` are the spawner's effective set and
     /// handlers (root and the host's handlers for an actor the host started).
     /// The actor's set is the parent's narrowed by its manifest policy. When
-    /// `spawner` is set, its `[[handler]]` configs must not exceed that set nor
+    /// `spawner` is set, the parent's set is first put in the actor's terms (its
+    /// `allowed_paths` relative to the actor's own root), and the actor's `[[handler]]` configs must not exceed that set nor
     /// the spawner's own handler configs, or the spawn is refused.
     async fn create_handler_registry_for_manifest(
         &self,
@@ -1332,10 +1333,20 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
             .permission_policy
             .check_enforced()
             .map_err(|e| anyhow::anyhow!("manifest {}: {}", manifest.name, e))?;
-        let effective = manifest.calculate_effective_permissions(parent_permissions);
         self.handler_registry
             .check_deny_blocks(&manifest.handlers)
             .map_err(|e| anyhow::anyhow!("invalid manifest: {}", e))?;
+        let effective = match spawner {
+            None => manifest.calculate_effective_permissions(parent_permissions),
+            Some(spawner) => {
+                let inherited = templates
+                    .permissions_for_child(&manifest.handlers, parent_permissions)
+                    .map_err(|e| {
+                        anyhow::anyhow!("manifest exceeds what spawner {} has: {}", spawner, e)
+                    })?;
+                manifest.calculate_effective_permissions(&inherited)
+            }
+        };
         let mut registry = match spawner {
             None => templates.clone_with_configs(&manifest.handlers, Some(&effective)),
             Some(spawner) => {

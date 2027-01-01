@@ -62,6 +62,14 @@ After `append-file`, `sync-file` makes the appended bytes durable.
 - **allowed-paths.** When set, the path must fall within one of the listed
   subtrees (relative to the root; `"/"` means the whole sandbox), or
   `permission-denied`.
+- **write-paths.** When set, a write must fall within one of these too, so an
+  actor can read a path it can't write. An empty list allows no writes; an
+  unset one allows them anywhere in the allowed-paths.
+- **Symlinks.** The root and both lists are checked on the path and on its real
+  location, with symlinks followed, so a link that points out of an allowed
+  directory or out of the sandbox is refused, and so is one that points
+  nowhere. List entries are not followed: one that is itself a symlink allows
+  nothing. A link swapped in between the check and the use can still race.
 - **rename.** Both `from` and `to` must pass all of the above. In addition,
   the real location of each path's parent directory, with symlinks resolved,
   must be inside the sandbox and the allowed-paths, so a symlinked directory
@@ -74,8 +82,48 @@ After `append-file`, `sync-file` makes the appended bytes durable.
   mount inside the sandbox), `rename` fails with `io-error` (EXDEV). It does
   not fall back to copying, which would not be atomic.
 
-The other functions resolve paths by path arithmetic only; a symlink inside
-the sandbox that points out is not caught for them.
+## Several paths, each read-only or writable
+
+A handler has one root. To give an actor several places inside it, each with its
+own mode, list them in its permission policy:
+
+```toml
+[[handler]]
+type = "filesystem"
+path = "/home/me"
+
+[permission_policy.file_system]
+type = "restrict"
+
+[permission_policy.file_system.config]
+read = true
+write = true
+execute = false
+allowed_paths = ["/app", "/kinds"]  # what it can read
+write_paths = ["/app"]              # what it can also write
+```
+
+Start every entry with `/`. Entries are compared as text with what the spawner
+has, so `"kinds"` is not inside `"/"` and is dropped.
+
+### Children
+
+The lists hold for the actors it spawns. They are relative to an actor's own
+root, so for a child with a root of its own (`path`) they are first put in terms
+of that root: an entry that holds the child's root becomes `/`, one inside it
+loses the prefix, and any other is dropped. Then the child's own policy, written
+in terms of its own root, narrows them. Children of the actor above:
+
+| Child's `path` | Reads | Writes |
+|----------------|-------|--------|
+| `/home/me` | `/app`, `/kinds` | `/app` |
+| `/home/me/app/node` | `/` | `/` |
+| `/home/me/kinds` | `/` | nothing |
+| `/home/me/secret` | the spawn is refused: nothing in it is allowed | |
+| none, or `new_dir = true` | all of its own temp directory | the same |
+
+A child with no `filesystem` block has its spawner's root and lists. A replay
+`chain` a child names must be a file its spawner may read.
 
 ## Chain events
 
