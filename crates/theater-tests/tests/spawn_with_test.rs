@@ -25,8 +25,9 @@ use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
-/// For what must not wait for a child's init.
-const SOON: Duration = Duration::from_secs(2);
+/// For what must not wait for a child's init, which waits for a minute. Long, for a busy machine: a
+/// debug build takes seconds over a 5 MiB event.
+const SOON: Duration = Duration::from_secs(30);
 /// How long a child's init waits for an address that never answers.
 const CONNECT_DEADLINE_SECS: u64 = 60;
 const INIT: &str = "theater:simple/actor.init";
@@ -171,7 +172,7 @@ impl Spawner {
     async fn event(&self, n: u32) -> ChainEventPayload {
         let started = Instant::now();
         while self.count().await <= n {
-            assert!(started.elapsed() < Duration::from_secs(10), "no event {n}");
+            assert!(started.elapsed() < SOON, "no event {n}");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let data = self.call("event", vec![Value::U32(n)]).await.unwrap();
