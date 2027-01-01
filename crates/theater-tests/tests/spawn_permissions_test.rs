@@ -16,7 +16,7 @@ use theater::config::actor_manifest::{
     ReplayHandlerConfig,
 };
 use theater::config::inheritance::{HandlerInheritance, HandlerPermissionPolicy};
-use theater::config::permissions::HttpClientPermissions;
+use theater::config::permissions::{FileSystemPermissions, HttpClientPermissions};
 use theater::handler::HandlerRegistry;
 use theater::id::TheaterId;
 use theater::messages::{default_init_state, TheaterCommand};
@@ -394,6 +394,98 @@ async fn policy_restriction_narrows_what_children_may_ask_for() {
     )
     .await
     .expect("within the grant");
+}
+
+/// A policy that reads only `allowed` and writes only `write`, as the actor's
+/// own root sees them.
+fn fs_policy(allowed: &[&str], write: &[&str]) -> HandlerPermissionPolicy {
+    let list = |l: &[&str]| Some(l.iter().map(|p| p.to_string()).collect());
+    HandlerPermissionPolicy {
+        file_system: HandlerInheritance::Restrict(FileSystemPermissions {
+            read: true,
+            write: true,
+            execute: false,
+            allowed_commands: None,
+            new_dir: Some(true),
+            allowed_paths: list(allowed),
+            write_paths: list(write),
+        }),
+        ..Default::default()
+    }
+}
+
+/// `allowed_paths` are relative to an actor's own root, so a child with another
+/// root has its spawner's put in terms of that root. A spawn shows what the
+/// spawner was given: a child's root must hold something its spawner may use.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn allowed_paths_hold_for_children_with_their_own_root() {
+    let (_base, root) = dirs();
+    for dir in ["app/node/data", "app/other", "kinds", "secret/kinds"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    let tx = start_runtime(&root);
+    let mut restricted = manifest("parent", vec![]);
+    restricted.permission_policy = fs_policy(&["/app", "/kinds"], &["/app"]);
+    let parent = spawn(&tx, restricted, None).await.expect("parent");
+
+    // Rooted inside an entry, the whole root is the child's to hand on.
+    let node = spawn(
+        &tx,
+        manifest("node", vec![fs(root.join("app/node"))]),
+        Some(parent),
+    )
+    .await
+    .expect("a child inside an allowed path");
+    spawn(
+        &tx,
+        manifest("g-data", vec![fs(root.join("app/node/data"))]),
+        Some(node),
+    )
+    .await
+    .expect("a grandchild inside the child's root");
+
+    // Nothing in secret/ is the parent's, though it has a kinds/ of its own.
+    refused(
+        &tx,
+        manifest("secret", vec![fs(root.join("secret"))]),
+        parent,
+        "filesystem",
+        "path",
+    )
+    .await;
+    for chain in ["secret/x.json", "x.json"] {
+        let chain = root.join(chain);
+        refused(
+            &tx,
+            manifest(
+                "replay-secret",
+                vec![HandlerConfig::new("replay", ReplayHandlerConfig { chain })],
+            ),
+            parent,
+            "replay",
+            "chain",
+        )
+        .await;
+    }
+
+    // The same root, narrowed by the child's own policy: its child can't get
+    // kinds/ back, by naming the path or by asking for it in a policy.
+    let mut narrowed = manifest("narrowed", vec![fs(root.clone())]);
+    narrowed.permission_policy = fs_policy(&["/app/node"], &[]);
+    let narrowed = spawn(&tx, narrowed, Some(parent)).await.expect("narrowed");
+    let mut asks = manifest("g-asks", vec![fs(root.clone())]);
+    asks.permission_policy = fs_policy(&["/app/node", "/kinds"], &["/app/node"]);
+    let asks = spawn(&tx, asks, Some(narrowed)).await.expect("g-asks");
+    for spawner in [narrowed, asks] {
+        refused(
+            &tx,
+            manifest("kinds", vec![fs(root.join("kinds"))]),
+            spawner,
+            "filesystem",
+            "path",
+        )
+        .await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

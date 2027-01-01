@@ -161,18 +161,28 @@ pub fn check_path_within(
     path: &std::path::Path,
     root: &std::path::Path,
 ) -> Result<(), String> {
+    path_within(key, path, root).map(|_| ())
+}
+
+/// [`check_path_within`], giving where `path` really is, relative to the real
+/// `root`: empty for the root itself.
+pub fn path_within(
+    key: &str,
+    path: &std::path::Path,
+    root: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
     // The root may not exist yet (a store makes its directory on first use).
     let real_root = std::fs::canonicalize(root)
         .or_else(|_| real_path(root))
         .map_err(|e| format!("the spawner's {} {}", key, e))?;
     let real = real_path(path).map_err(|e| format!("{} {}", key, e))?;
-    if !real.starts_with(&real_root) {
-        return Err(format!(
+    match real.strip_prefix(&real_root) {
+        Ok(inside) => Ok(inside.to_path_buf()),
+        Err(_) => Err(format!(
             "{} {:?} is outside the spawner's {:?}",
             key, path, real_root
-        ));
+        )),
     }
-    Ok(())
 }
 
 /// Where `path` really is: its longest existing ancestor with symlinks

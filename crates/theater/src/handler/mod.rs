@@ -247,6 +247,28 @@ impl HandlerRegistry {
         Ok(self.clone_with_configs(configs, permissions))
     }
 
+    /// The spawner's `permissions` as a child with these configs has them, before
+    /// the child's own policy narrows them. `self` is the spawner's own handlers:
+    /// each puts its part in the child's terms
+    /// ([`Handler::permissions_for_child`]).
+    pub fn permissions_for_child(
+        &self,
+        configs: &[HandlerConfig],
+        permissions: &crate::config::permissions::HandlerPermission,
+    ) -> Result<crate::config::permissions::HandlerPermission, String> {
+        let mut permissions = permissions.clone();
+        for handler in &self.handlers {
+            let config = configs.iter().find(|c| c.type_name() == handler.name());
+            if config.is_some_and(|c| c.denied()) {
+                continue;
+            }
+            handler
+                .permissions_for_child(config, &mut permissions)
+                .map_err(|e| format!("[[handler]] '{}': {}", handler.name(), e))?;
+        }
+        Ok(permissions)
+    }
+
     /// Check a manifest's deny blocks (`deny = true`, ticket 0352) against
     /// `self`, the host's handlers: each is `deny = true` and nothing else, is
     /// the only block for its type, and names a type the host has. A deny for a
@@ -339,6 +361,22 @@ pub trait Handler: Send + Sync + 'static {
     /// the spawner's lists. Return `Err` naming the config key that exceeds it.
     /// The default accepts everything (handlers that don't narrow yet).
     fn check_child_config(&self, _config: &HandlerConfig) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Put this handler's part of `permissions`, the spawner's, in the terms of a
+    /// child with `config` (`None` when it has no block and inherits this
+    /// instance).
+    ///
+    /// For a permission that means something only beside a handler's config, as
+    /// the filesystem's `allowed_paths` are relative to its root. It must not
+    /// widen anything. The child's own policy is applied to the result. The
+    /// default leaves them as they are.
+    fn permissions_for_child(
+        &self,
+        _config: Option<&HandlerConfig>,
+        _permissions: &mut crate::config::permissions::HandlerPermission,
+    ) -> Result<(), String> {
         Ok(())
     }
 

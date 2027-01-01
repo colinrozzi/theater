@@ -23,6 +23,10 @@
 //! - **allowed-paths.** When [`FileSystemPermissions::allowed_paths`] is set, the
 //!   resolved path must fall within one of those subtrees (interpreted relative
 //!   to the sandbox root) or the op is rejected `permission-denied`.
+//!   [`FileSystemPermissions::write_paths`] narrows writes the same way.
+//! - **children.** Both lists hold for a spawned child with a root of its own:
+//!   they are put in terms of that root, and a root they leave nothing in is
+//!   refused. See [`paths_in_child`].
 //! - **symlinks.** The root and the allowed-paths are checked on each path's
 //!   real location too (symlinks followed), so a link inside the sandbox that
 //!   points out of an allowed directory, or out of the sandbox, is refused, and
@@ -64,7 +68,7 @@ use tracing::{debug, info, warn};
 
 use theater::actor::handle::ActorHandle;
 use theater::config::actor_manifest::FileSystemHandlerConfig;
-use theater::config::enforcement::check_path_within;
+use theater::config::enforcement::path_within;
 use theater::config::permissions::{FileSystemPermissions, HandlerPermission};
 use theater::handler::{Handler, HandlerContext, SharedActorInstance};
 use theater::shutdown::ShutdownReceiver;
@@ -247,6 +251,33 @@ fn check_allowed(
     Ok(())
 }
 
+/// An `allowed_paths` or `write_paths` entry relative to the root, read as
+/// [`check_allowed`] does; `None` for one that matches nothing (it has a `..`).
+fn entry_in_root(entry: &str) -> Option<PathBuf> {
+    resolve_in_sandbox(Path::new(""), entry.trim_start_matches('/')).ok()
+}
+
+/// A spawner's path list as its child, rooted at `child_root` (relative to the
+/// spawner's root, symlinks resolved), has it: an entry that holds the child's
+/// root becomes `/`, one inside it loses the prefix, any other is dropped.
+///
+/// The entries' own symlinks are not followed, as [`check_allowed`] doesn't
+/// follow them: an entry that is a link gives the spawner nothing, so it must
+/// give its child nothing.
+fn paths_in_child(entries: &[String], child_root: &Path) -> Vec<String> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let entry = entry_in_root(entry)?;
+            if child_root.starts_with(&entry) {
+                return Some("/".to_string());
+            }
+            let inside = entry.strip_prefix(child_root).ok()?;
+            Some(format!("/{}", inside.display()))
+        })
+        .collect()
+}
+
 /// The real location of `resolved`: symlinks followed in every component that
 /// exists, and the missing tail (what a write or create-dir is about to make)
 /// appended as is, since a component that doesn't exist can't be a link. A
@@ -343,11 +374,11 @@ async fn prepare(
 /// sandbox and the allowed-paths.
 ///
 /// [`resolve_in_sandbox`] is pure path arithmetic, so a symlinked directory
-/// inside the sandbox that points out (`out -> /elsewhere`) passes it. For most
-/// ops that is a known v1 gap; for rename it would let an actor move a host file
-/// into its sandbox, or move one of its files out. The final component is left
-/// unresolved on purpose: rename acts on a symlink itself, never its target.
-/// The sandbox root itself cannot be renamed or replaced.
+/// inside the sandbox that points out (`out -> /elsewhere`) passes it, and would
+/// let an actor move a host file into its sandbox, or move one of its files out.
+/// The final component is left unresolved on purpose, unlike in [`prepare`]:
+/// rename acts on a symlink itself, never its target. The sandbox root itself
+/// cannot be renamed or replaced.
 async fn prepare_rename(
     perms: &Option<FileSystemPermissions>,
     root: &Path,
@@ -618,6 +649,41 @@ impl FileSystemHandler {
         }
         Ok(canonical)
     }
+
+    /// The configured root, or `None` when it is a fresh temp directory.
+    fn configured_root(&self) -> Option<&Path> {
+        match self.new_dir {
+            Some(true) => None,
+            _ => self.path.as_deref(),
+        }
+    }
+
+    /// Where a child's `config` puts its root, relative to this (the spawner's)
+    /// root with symlinks resolved. `None` when it gets a fresh temp directory,
+    /// which holds nothing of the spawner's. A root outside this one is refused.
+    fn child_root(
+        &self,
+        config: &theater::config::actor_manifest::HandlerConfig,
+    ) -> Result<Option<PathBuf>, String> {
+        let child = config
+            .parse::<FileSystemHandlerConfig>()
+            .map_err(|e| format!("invalid config: {}", e))?;
+        let child = Self::new(child, None);
+        let Some(path) = child.configured_root() else {
+            return Ok(None);
+        };
+        self.within_root("path", path).map(Some)
+    }
+
+    /// Where the host `path` (a child's config value for `key`) is in this root.
+    fn within_root(&self, key: &str, path: &Path) -> Result<PathBuf, String> {
+        match self.configured_root() {
+            Some(root) => path_within(key, path, root),
+            None => Err(format!(
+                "{key} {path:?} is not allowed: the spawner has only a temporary root"
+            )),
+        }
+    }
 }
 
 /// A fresh, process-and-time-unique temp directory path (not yet created). The
@@ -733,32 +799,56 @@ impl Handler for FileSystemHandler {
         &self,
         config: &theater::config::actor_manifest::HandlerConfig,
     ) -> Result<(), String> {
-        let child = config
-            .parse::<FileSystemHandlerConfig>()
-            .map_err(|e| format!("invalid config: {}", e))?;
-        // A fresh temp dir (new_dir, or no path) holds nothing of the spawner's.
-        let child_path = match (&child.path, child.new_dir) {
-            (_, Some(true)) | (None, _) => return Ok(()),
-            (Some(p), _) => p,
+        let Some(root) = self.child_root(config)? else {
+            return Ok(());
         };
-        match (&self.path, self.new_dir) {
-            (Some(root), new_dir) if new_dir != Some(true) => {
-                check_path_within("path", child_path, root)
-            }
-            _ => Err(format!(
-                "path {:?} is not allowed: the spawner has only a temporary root",
-                child_path
+        // No permissions at all is the runtime's to refuse: the child has none
+        // either, and they aren't about its path.
+        let allowed = self
+            .permissions
+            .as_ref()
+            .and_then(|p| p.allowed_paths.as_ref());
+        match allowed {
+            Some(allowed) if paths_in_child(allowed, &root).is_empty() => Err(format!(
+                "path {:?} in the spawner's root holds nothing in its allowed_paths {:?}",
+                root, allowed
             )),
+            _ => Ok(()),
         }
     }
 
-    fn check_child_path(&self, key: &str, path: &std::path::Path) -> Result<(), String> {
-        match (&self.path, self.new_dir) {
-            (Some(root), new_dir) if new_dir != Some(true) => check_path_within(key, path, root),
-            _ => Err(format!(
-                "{key} {path:?} is not allowed: the spawner has only a temporary root"
-            )),
+    fn permissions_for_child(
+        &self,
+        config: Option<&theater::config::actor_manifest::HandlerConfig>,
+        permissions: &mut HandlerPermission,
+    ) -> Result<(), String> {
+        let child_root = match config {
+            Some(config) => self.child_root(config)?,
+            // It inherits this root, where the lists already mean what they say,
+            // unless that is a temp directory: then it gets a new one.
+            None if self.configured_root().is_some() => return Ok(()),
+            None => None,
+        };
+        let Some(fs) = permissions.file_system.as_mut() else {
+            return Ok(());
+        };
+        for list in [&mut fs.allowed_paths, &mut fs.write_paths] {
+            *list = match (&child_root, list.take()) {
+                // An emptied list stays a list: `None` would mean anywhere.
+                (Some(root), Some(entries)) => Some(paths_in_child(&entries, root)),
+                // A fresh temp directory is all the child's own.
+                _ => None,
+            };
         }
+        Ok(())
+    }
+
+    fn check_child_path(&self, key: &str, path: &std::path::Path) -> Result<(), String> {
+        let inside = self.within_root(key, path)?;
+        let p = gate(&self.permissions, false)
+            .map_err(|e| format!("{key} {path:?} is not allowed: {e}"))?;
+        check_allowed(Path::new(""), p, &inside, &path.to_string_lossy())
+            .map_err(|e| format!("{key} is not allowed: {e}"))
     }
 
     fn setup(
@@ -1241,7 +1331,7 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let root = base.path().join("root");
         std::fs::create_dir_all(&root).unwrap();
-        let parent = spawner(&root);
+        let parent = spawner_with(&root, perms(false, Some(vec!["/"])));
         assert!(parent
             .check_child_path("chain", &root.join("a.chain.json"))
             .is_ok());
@@ -1253,6 +1343,190 @@ mod tests {
         assert!(temp
             .check_child_path("chain", &std::env::temp_dir().join("x"))
             .is_err());
+    }
+
+    fn spawner_with(root: &Path, perms: Option<FileSystemPermissions>) -> FileSystemHandler {
+        let mut spawner = spawner(root);
+        spawner.permissions = perms;
+        spawner
+    }
+
+    /// Reads `/app` and `/kinds`, writes `/app`.
+    fn app_and_kinds() -> Option<FileSystemPermissions> {
+        let mut p = perms(true, Some(vec!["/app", "/kinds"]));
+        p.as_mut().unwrap().write_paths = Some(vec!["/app".to_string()]);
+        p
+    }
+
+    /// What `spawner` leaves a child with `config`, as the runtime asks it.
+    fn handed_down(
+        spawner: &FileSystemHandler,
+        config: Option<&theater::config::actor_manifest::HandlerConfig>,
+    ) -> Result<Option<FileSystemPermissions>, String> {
+        let mut permissions = HandlerPermission {
+            file_system: spawner.permissions.clone(),
+            ..Default::default()
+        };
+        spawner.permissions_for_child(config, &mut permissions)?;
+        if let Some(config) = config {
+            spawner.check_child_config(config)?;
+        }
+        Ok(permissions.file_system)
+    }
+
+    fn lists(p: Option<FileSystemPermissions>) -> (Option<Vec<String>>, Option<Vec<String>>) {
+        let p = p.expect("the capability stays");
+        (p.allowed_paths, p.write_paths)
+    }
+
+    fn some(paths: &[&str]) -> Option<Vec<String>> {
+        Some(paths.iter().map(|p| p.to_string()).collect())
+    }
+
+    #[tokio::test]
+    async fn a_child_rooted_in_a_writable_entry_can_write_its_root() {
+        let s = Scratch::new();
+        let node = s.sandbox.join("app/node");
+        std::fs::create_dir_all(&node).unwrap();
+        let parent = spawner_with(&s.sandbox, app_and_kinds());
+        let p = handed_down(&parent, Some(&child(&node))).unwrap();
+        prepare(&p, &node, "store/new", true).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_read_only_entry_stays_read_only_in_a_child() {
+        let s = Scratch::new();
+        let kinds = s.sandbox.join("kinds");
+        std::fs::create_dir(&kinds).unwrap();
+        std::fs::write(kinds.join("k"), b"k").unwrap();
+        let parent = spawner_with(&s.sandbox, app_and_kinds());
+        let p = handed_down(&parent, Some(&child(&kinds))).unwrap();
+        prepare(&p, &kinds, "k", false).await.unwrap();
+        assert!(matches!(
+            prepare(&p, &kinds, "k", true).await,
+            Err(FsError::PermissionDenied(_))
+        ));
+        // Emptied, not unset: unset would be "anywhere".
+        assert_eq!(lists(p), (some(&["/"]), some(&[])));
+    }
+
+    #[test]
+    fn a_child_root_with_nothing_allowed_in_it_is_refused() {
+        let s = Scratch::new();
+        // `secret/kinds` is not the spawner's `/kinds`, `app2` is not in `/app`.
+        std::fs::create_dir_all(s.sandbox.join("secret/kinds")).unwrap();
+        std::fs::create_dir(s.sandbox.join("app2")).unwrap();
+        let parent = spawner_with(&s.sandbox, app_and_kinds());
+        for dir in ["secret", "secret/kinds", "app2", "not-made-yet"] {
+            let err = handed_down(&parent, Some(&child(&s.sandbox.join(dir)))).unwrap_err();
+            assert!(
+                err.contains("path") && err.contains("allowed_paths"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn lists_are_put_in_terms_of_the_childs_root() {
+        let s = Scratch::new();
+        let mut granted = perms(true, Some(vec!["a/b", "/a/c/", "/a/../x", "/other"]));
+        granted.as_mut().unwrap().write_paths = some(&["/a/b/w"]);
+        let parent = spawner_with(&s.sandbox, granted);
+        for (root, allowed, write) in [
+            // The same root, one above entries, equal to one, inside one.
+            ("", vec!["/a/b", "/a/c", "/other"], vec!["/a/b/w"]),
+            ("a", vec!["/b", "/c"], vec!["/b/w"]),
+            ("a/b", vec!["/"], vec!["/w"]),
+            ("a/b/w/deep", vec!["/"], vec!["/"]),
+            ("a/c", vec!["/"], vec![]),
+        ] {
+            let p = handed_down(&parent, Some(&child(&s.sandbox.join(root)))).unwrap();
+            assert_eq!(lists(p), (some(&allowed), some(&write)), "{root:?}");
+        }
+
+        // No lists: the child has none.
+        let parent = spawner_with(&s.sandbox, perms(true, None));
+        let p = handed_down(&parent, Some(&child(&s.sandbox.join("a")))).unwrap();
+        assert_eq!(lists(p), (None, None));
+        // No block: the same root, so the same lists.
+        let parent = spawner_with(&s.sandbox, app_and_kinds());
+        assert_eq!(handed_down(&parent, None).unwrap(), app_and_kinds());
+    }
+
+    #[test]
+    fn a_childs_root_is_compared_by_its_real_location() {
+        let s = Scratch::new();
+        std::fs::create_dir_all(s.sandbox.join("app/node")).unwrap();
+        std::fs::create_dir(s.sandbox.join("target")).unwrap();
+        let link = |to: &str, at: &str| {
+            std::os::unix::fs::symlink(s.sandbox.join(to), s.sandbox.join(at)).unwrap()
+        };
+        link("app/node", "to-node");
+        link("target", "app/to-target");
+        link("target", "link");
+
+        // A link to an allowed place is that place; one in it that leads out isn't.
+        let parent = spawner_with(&s.sandbox, app_and_kinds());
+        let p = handed_down(&parent, Some(&child(&s.sandbox.join("to-node")))).unwrap();
+        assert_eq!(lists(p), (some(&["/"]), some(&["/"])));
+        assert!(handed_down(&parent, Some(&child(&s.sandbox.join("app/to-target")))).is_err());
+
+        // An entry that is a link gives the spawner nothing, so its child nothing.
+        let parent = spawner_with(&s.sandbox, perms(true, Some(vec!["/link"])));
+        assert!(handed_down(&parent, Some(&child(&s.sandbox.join("link")))).is_err());
+        assert!(handed_down(&parent, Some(&child(&s.sandbox.join("target")))).is_err());
+    }
+
+    #[test]
+    fn a_child_with_a_temp_root_gets_all_of_it() {
+        let s = Scratch::new();
+        let parent = spawner_with(&s.sandbox, app_and_kinds());
+        let fresh = |path: Option<PathBuf>, new_dir| {
+            theater::config::actor_manifest::HandlerConfig::new(
+                "filesystem",
+                FileSystemHandlerConfig {
+                    path,
+                    new_dir,
+                    allowed_commands: None,
+                },
+            )
+        };
+        for config in [
+            fresh(None, None),
+            fresh(Some(s.sandbox.join("secret")), Some(true)),
+        ] {
+            let p = handed_down(&parent, Some(&config)).unwrap();
+            assert_eq!(lists(p), (None, None));
+        }
+        // A spawner with a temp root: a child without a block gets a new one.
+        let mut parent = FileSystemHandler::new(cfg(), app_and_kinds());
+        let p = handed_down(&parent, None).unwrap();
+        assert_eq!(lists(p), (None, None));
+        // The read and write bits stay.
+        parent.permissions = perms(false, Some(vec!["/app"]));
+        assert!(!handed_down(&parent, None).unwrap().unwrap().write);
+    }
+
+    #[test]
+    fn a_chain_must_be_a_file_the_spawner_may_read() {
+        let s = Scratch::new();
+        let check = |p: Option<FileSystemPermissions>, chain: &str| {
+            spawner_with(&s.sandbox, p).check_child_path("chain", &s.sandbox.join(chain))
+        };
+        check(app_and_kinds(), "kinds/c.json").unwrap();
+        for chain in ["secret/c.json", "kinds2/c.json", "c.json"] {
+            let err = check(app_and_kinds(), chain).unwrap_err();
+            assert!(err.contains("chain") && err.contains("allowed"), "{err}");
+        }
+        let mut blind = app_and_kinds();
+        blind.as_mut().unwrap().read = false;
+        for p in [blind, None] {
+            let err = check(p, "kinds/c.json").unwrap_err();
+            assert!(
+                err.contains("chain") && err.contains("not granted"),
+                "{err}"
+            );
+        }
     }
 
     #[test]

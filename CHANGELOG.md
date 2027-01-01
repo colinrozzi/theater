@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- **`allowed_paths` and `write_paths` hold for spawned children**: they are relative to an actor's root, and a child with a root of its own now has its spawner's put in terms of that root. Before, the child read them from its own root, so it could lose what its spawner gave it, or reach what its spawner couldn't.
+- **Some spawns are now refused**: a child whose filesystem `path` holds nothing in its spawner's `allowed_paths`, and a replay `chain` its spawner may not read. Spawners with no lists of their own see no change.
+
 ## v0.3.0 (2026-04-26)
 
 ### Added
