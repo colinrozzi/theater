@@ -81,14 +81,14 @@ of sense and simplifies implementations a lot of the time".
 **So:** nothing in the runtime's command loop, or in the delivery of events, waits for an
 actor's code or for the network; where something still can
 ([docs](docs/messaging-and-lifecycle-behavior.md), "Known gaps"), that's a bug to fix. An
-actor that must go on answering gives the waiting to
-another actor: `runtime.spawn-with`, without `wait`, starts one whose init does the waiting,
-and hands over its chain from the first event. keeper's fetcher of packages is meant to be one. Where
-one actor has many waits at once, a host function may also have a form that returns at once
-and tells the outcome later, as an event: `tcp.connect-async` answers an id, and
-`on-connect` gets the connection or the error under it. That's there for an actor that wants
-it, not something every host function needs. What the actor started ends with the actor: a
-connect still under way is dropped and its socket closed.
+actor that must go on answering gives the waiting to another actor: `runtime.spawn-with`,
+without `wait`, starts one whose init does the waiting, and hands over its chain from the
+first event. Keeper's fetcher of packages is to be one. Where one actor has many waits at
+once, a host function may also have a form that returns at once and tells the outcome later,
+as an event: `tcp.connect-async` answers an id, and `on-connect` gets the connection or the
+error under it. That's there for an actor that wants it, not something every host function
+needs. What the actor started ends with the actor: a connect still under way is dropped and
+its socket closed.
 
 *Colin, 2027-01-01 (ticket t-ffb054d601ce), which changes what stood here before, that
 nothing an actor waits for on the network should hold up its other callers. The async
