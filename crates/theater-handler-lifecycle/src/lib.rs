@@ -52,7 +52,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{oneshot, Notify};
 
 use theater::pack_bridge::{
-    pact_result_host_fn, parse_pact, InterfaceImpl, Pattern, TypeHash, Value, ValueType,
+    pact_result_host_fn, parse_pact, InterfaceImpl, Pattern, TypeHash, Value,
 };
 
 /// Import side: `link`/`monitor` host functions the actor calls.
@@ -294,11 +294,11 @@ impl Handler for LifecycleHandler {
                             &actor_handle,
                             subject_id,
                             format!("monitor-dropped:{dropped}"),
-                            &[],
+                            Vec::new(),
                         )
                         .await;
                     }
-                    deliver_to_wasm(&actor_handle, subject_id, event.event_type, &event.data).await;
+                    deliver_to_wasm(&actor_handle, subject_id, event.event_type, event.data).await;
                 }
             };
 
@@ -342,6 +342,31 @@ impl Handler for LifecycleHandler {
             self.subs.clone(),
             self.self_id.clone(),
         );
+        // For the actor's other handlers, such as runtime's `spawn-with`.
+        ctx.monitor.set({
+            let (theater_tx, event_tx, subs, self_id) = monitor.clone();
+            Box::new(move |subject, filter| {
+                let (theater_tx, event_tx, subs, self_id) = (
+                    theater_tx.clone(),
+                    event_tx.clone(),
+                    subs.clone(),
+                    self_id.clone(),
+                );
+                Box::pin(async move {
+                    subscribe(
+                        id,
+                        subject,
+                        &theater_tx,
+                        event_tx,
+                        &subs,
+                        &self_id,
+                        vec![filter],
+                        Target::DeliverToWasm,
+                    )
+                    .await
+                })
+            })
+        });
         let unlink = (
             self.theater_tx.clone(),
             self.event_tx.clone(),
@@ -520,21 +545,24 @@ impl DeliveryQueue {
     }
 }
 
+/// `handle-actor-event`'s arguments. The data is one buffer, not a `Value` a
+/// byte: an event holds whatever its actor read or sent, which can be megabytes.
+fn event_params(subject: TheaterId, event_type: String, data: Vec<u8>) -> Value {
+    Value::Tuple(vec![
+        Value::String(subject.to_string()),
+        Value::String(event_type),
+        Value::Bytes(data),
+    ])
+}
+
 /// Call the actor's `handle-actor-event(subject, event-type, data)`.
 async fn deliver_to_wasm(
     actor_handle: &ActorHandle,
     subject: TheaterId,
     event_type: String,
-    data: &[u8],
+    data: Vec<u8>,
 ) {
-    let params = Value::Tuple(vec![
-        Value::String(subject.to_string()),
-        Value::String(event_type),
-        Value::List {
-            elem_type: ValueType::U8,
-            items: data.iter().map(|b| Value::U8(*b)).collect(),
-        },
-    ]);
+    let params = event_params(subject, event_type, data);
     if let Err(e) = actor_handle
         .call_function(
             "theater:simple/lifecycle-handlers.handle-actor-event".to_string(),
@@ -546,11 +574,7 @@ async fn deliver_to_wasm(
     }
 }
 
-/// Record a `{filter, target}` for the caller against `subject`, subscribing
-/// this handler to the subject's chain on the first subscription to it.
-///
-/// The first subscription waits for the runtime's [`SubscribeReply`]: an unknown
-/// or already-terminated subject is an `err`, and the local entry is removed.
+/// [`subscribe`] for a host function: `input` names the subject.
 #[allow(clippy::too_many_arguments)]
 async fn add_subscription(
     id: TheaterId,
@@ -563,10 +587,34 @@ async fn add_subscription(
     target: Target,
 ) -> Result<Value, Value> {
     let subject = parse_subject(input)?;
+    subscribe(
+        id, subject, theater_tx, event_tx, subs, self_id, filter, target,
+    )
+    .await
+    .map(|()| Value::Tuple(vec![]))
+    .map_err(Value::String)
+}
+
+/// Record a `{filter, target}` for the caller against `subject`, subscribing
+/// this handler to the subject's chain on the first subscription to it.
+///
+/// The first subscription waits for the runtime's [`SubscribeReply`]: an unknown
+/// or already-terminated subject is an `err`, and the local entry is removed.
+#[allow(clippy::too_many_arguments)]
+async fn subscribe(
+    id: TheaterId,
+    subject: TheaterId,
+    theater_tx: &UnboundedSender<TheaterCommand>,
+    event_tx: mpsc::Sender<(TheaterId, ChainEvent)>,
+    subs: &Subs,
+    self_id: &Arc<Mutex<Option<TheaterId>>>,
+    filter: Vec<Pattern>,
+    target: Target,
+) -> Result<(), String> {
     // Watching yourself can only loop (each delivery adds events to the chain
     // being watched), and a link to yourself means nothing.
     if subject == id {
-        return Err(Value::String("cannot link/monitor self".into()));
+        return Err("cannot link/monitor self".into());
     }
     *self_id.lock().unwrap() = Some(id);
     let first = {
@@ -593,10 +641,10 @@ async fn add_subscription(
         };
         if let Some(error) = error {
             subs.lock().unwrap().remove(&subject);
-            return Err(Value::String(error));
+            return Err(error);
         }
     }
-    Ok(Value::Tuple(vec![]))
+    Ok(())
 }
 
 /// Drop the caller's subscriptions of `target` on `subject`, unsubscribing from
@@ -643,6 +691,34 @@ mod tests {
         let handler = LifecycleHandler::new(tx);
         assert_eq!(handler.name(), "lifecycle");
         assert_eq!(lifecycle_interface().hash(), lifecycle_interface().hash());
+    }
+
+    /// A `Value` a byte made a 5 MiB event cost its host hundreds of megabytes.
+    /// On the wire the two are the same `list<u8>`.
+    #[test]
+    fn an_events_data_is_one_buffer() {
+        use theater::pack_bridge::encode_value;
+        let id = TheaterId::generate();
+        let params = event_params(id, "wasm".into(), vec![1, 2, 3]);
+        let Value::Tuple(args) = &params else {
+            panic!("{params:?}")
+        };
+        assert!(
+            matches!(&args[2], Value::Bytes(b) if b == &[1, 2, 3]),
+            "{params:?}"
+        );
+        let a_value_a_byte = Value::Tuple(vec![
+            args[0].clone(),
+            args[1].clone(),
+            Value::List {
+                elem_type: theater::pack_bridge::ValueType::U8,
+                items: vec![Value::U8(1), Value::U8(2), Value::U8(3)],
+            },
+        ]);
+        assert_eq!(
+            encode_value(&params).unwrap(),
+            encode_value(&a_value_a_byte).unwrap()
+        );
     }
 
     #[test]

@@ -27,6 +27,20 @@ interface runtime {
     // on the wire.
     type actor-id = string;
 
+    // What `spawn-with` does besides spawning.
+    record spawn-options {
+        // `some(filter)`: the caller monitors the new actor from its first
+        // event, the call of its init, as `lifecycle.monitor-filtered` with
+        // that filter would (a serialized packr_abi::Pattern). Needs the
+        // caller's own lifecycle handler, and is ended by `unmonitor`.
+        monitor: option<value>,
+        // true: answer once init is done, as `spawn` does; a failed init is
+        // `init-failed`. false: answer with the id as soon as init is started.
+        // How init went is then on the actor's chain: its result, or its error
+        // and then the terminal event, as a failed init ends the actor.
+        wait: bool,
+    }
+
     // How any op on this interface can fail. Structured so callers can react
     // (escalate vs give up vs retry) instead of substring-matching. `internal`
     // is the LAST-resort catch-all — an opaque runtime op error we can't yet
@@ -36,7 +50,7 @@ interface runtime {
         runtime-unavailable,        // the runtime is shutting down / not accepting commands
         actor-not-found(string),    // id is not a live actor
         invalid-argument(string),   // bad id / manifest / etc.
-        spawn-failed(spawn-failure),// a spawn/spawn-and-wait failed; see spawn-failure for why
+        spawn-failed(spawn-failure),// a spawn failed; see spawn-failure for why
         internal(string),           // genuinely host-internal failure (runtime bug/invariant)
     }
 
@@ -53,7 +67,7 @@ interface runtime {
         missing-metadata(string),   // actor has no __pack_types — not a valid Pack actor
         init-failed(string),        // the actor's own init export errored or trapped
         child-panicked(string),     // (spawn-and-wait) the child panicked while waited on
-        child-stopped(string),      // (spawn-and-wait) the child was stopped externally
+        child-stopped(string),      // the child was stopped externally (while spawn-and-wait waited, or before spawn-with started its init)
         timeout(string),            // (spawn-and-wait) the child didn't finish in time
         internal(string),           // spawn-time host-internal failure (detail preserved)
     }
@@ -74,6 +88,11 @@ interface runtime {
         // Spawn (setup + init) and block until the actor's init completes.
         // Same `init-state` semantics as `spawn`. timeout-ms: optional. Mutate.
         spawn-and-wait: func(manifest: string, init-state: option<value>, wasm-bytes: option<list<u8>>, timeout-ms: option<u64>) -> result<option<list<u8>>, runtime-error>
+
+        // Spawn, with options. The first three arguments are `spawn`'s. An init
+        // that waits for something, on the network say, doesn't hold the caller
+        // if `wait` is false, and `kill-actor` ends it. Mutate.
+        spawn-with: func(manifest: string, init-state: option<value>, wasm-bytes: option<list<u8>>, options: spawn-options) -> result<string, runtime-error>
 
         // Every actor in the runtime, as (id, name, parent-id). Inspect.
         list-actors: func() -> result<list<actor-info>, runtime-error>

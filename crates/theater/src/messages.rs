@@ -196,10 +196,9 @@ pub enum TheaterCommand {
     ///
     /// ## Parameters
     ///
-    /// Identical to `SpawnActor`. The `init_state` is still stored as the
-    /// actor's initial state — it just isn't consumed by an automatic init
-    /// call. When a caller later RPCs `actor.init`, the actor receives that
-    /// state as the first parameter.
+    /// Identical to `SpawnActor`, but `init_state` is not used: the runtime
+    /// doesn't keep it. Whoever calls `actor.init` passes the state then
+    /// ([`ActorHandle::init`]).
     SetupActor {
         wasm_bytes: Vec<u8>,
         name: Option<String>,

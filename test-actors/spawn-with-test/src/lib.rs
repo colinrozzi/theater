@@ -1,0 +1,195 @@
+//! Spawns itself with `runtime.spawn-with`, and keeps what it then hears of the
+//! child, for `spawn_with_test`. Its init does what its initial state says, so
+//! the one wasm is both the spawner and every kind of child.
+
+#![no_std]
+
+extern crate alloc;
+
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use packr_guest::{export, import, pack_types, Value, ValueType};
+use theater_guest::{filters, StateCell};
+
+packr_guest::setup_guest!();
+
+pack_types! {
+    record spawn-options {
+        monitor: option<value>,
+        wait: bool,
+    }
+
+    variant spawn-failure {
+        bad-manifest(string),
+        wasm-fetch(string),
+        handler-registry(string),
+        wasm-invalid(string),
+        interface-mismatch(string),
+        missing-interface(string),
+        missing-metadata(string),
+        init-failed(string),
+        child-panicked(string),
+        child-stopped(string),
+        timeout(string),
+        internal(string),
+    }
+
+    variant runtime-error {
+        permission-denied(string),
+        runtime-unavailable,
+        actor-not-found(string),
+        invalid-argument(string),
+        spawn-failed(spawn-failure),
+        internal(string),
+    }
+
+    imports {
+        theater:simple/self {
+            log: func(msg: string),
+        }
+        theater:simple/tcp {
+            connect: func(address: string) -> result<string, string>,
+        }
+        theater:simple/runtime {
+            spawn-with: func(manifest: string, init-state: option<value>, wasm-bytes: option<list<u8>>, options: spawn-options) -> result<string, runtime-error>,
+            kill-actor: func(id: string) -> result<_, runtime-error>,
+        }
+    }
+    exports {
+        theater:simple/actor.init: func(config: value) -> result<_, string>,
+        theater:simple/lifecycle-handlers.handle-actor-event: func(subject: string, event-type: string, data: list<u8>) -> result<_, string>,
+        // Spawns a child with `mode` as its initial state, and answers its id.
+        // `watch`: "none", "everything" or "end".
+        theater:simple/spawn-with-test.spawn: func(manifest: string, mode: string, wasm: option<list<u8>>, watch: string, wait: bool) -> result<string, string>,
+        theater:simple/spawn-with-test.kill: func(id: string) -> result<string, string>,
+        // How many events it has been handed, and the nth one's data.
+        theater:simple/spawn-with-test.count: func() -> result<u32, string>,
+        theater:simple/spawn-with-test.event: func(n: u32) -> result<list<u8>, string>,
+    }
+}
+
+#[import(module = "theater:simple/self", name = "log")]
+fn log(msg: String);
+
+#[import(module = "theater:simple/tcp", name = "connect")]
+fn connect(address: String) -> Result<String, String>;
+
+#[import(module = "theater:simple/runtime", name = "spawn-with")]
+fn spawn_with(manifest: String, init_state: Value, wasm: Value, options: Value) -> Value;
+
+#[import(module = "theater:simple/runtime", name = "kill-actor")]
+fn kill_actor(id: String) -> Value;
+
+static EVENTS: StateCell<Vec<Vec<u8>>> = StateCell::new();
+
+fn answer(ok_type: ValueType, value: Result<Value, String>) -> Value {
+    Value::Result {
+        ok_type,
+        err_type: ValueType::String,
+        value: match value {
+            Ok(v) => Ok(Box::new(v)),
+            Err(e) => Err(Box::new(Value::String(e))),
+        },
+    }
+}
+
+fn done(value: Result<(), String>) -> Value {
+    let unit = Value::Tuple(vec![]);
+    answer(unit.infer_type(), value.map(|()| unit))
+}
+
+/// The host's answer, its error as text.
+fn host_answer(value: Value) -> Value {
+    let value = match value {
+        Value::Result { value: Ok(v), .. } => Ok(match *v {
+            Value::String(s) => Value::String(s),
+            _ => Value::String(String::from("ok")),
+        }),
+        Value::Result { value: Err(e), .. } => Err(format!("{e:?}")),
+        other => Err(format!("not a result: {other:?}")),
+    };
+    answer(ValueType::String, value)
+}
+
+/// "err", "connect:<address>" (waits for it), "log:<n>" (n events), or nothing.
+#[export(name = "theater:simple/actor.init")]
+fn init(config: Value) -> Value {
+    EVENTS.set(vec![]);
+    let mode = match config {
+        Value::String(mode) => mode,
+        Value::Tuple(mut items) if items.len() == 1 => match items.remove(0) {
+            Value::String(mode) => mode,
+            _ => String::new(),
+        },
+        _ => String::new(),
+    };
+    if mode == "err" {
+        return done(Err(String::from("asked to err")));
+    }
+    if let Some(address) = mode.strip_prefix("connect:") {
+        return done(connect(String::from(address)).map(|_| ()));
+    }
+    if let Some(bytes) = mode.strip_prefix("log:").and_then(|n| n.parse().ok()) {
+        log("x".repeat(bytes));
+    }
+    done(Ok(()))
+}
+
+#[export(name = "theater:simple/lifecycle-handlers.handle-actor-event")]
+fn handle_actor_event(_subject: String, _event_type: String, data: Vec<u8>) -> Value {
+    EVENTS.with_mut(|events| events.push(data));
+    done(Ok(()))
+}
+
+#[export(name = "theater:simple/spawn-with-test.spawn")]
+fn spawn(manifest: String, mode: String, wasm: Value, watch: String, wait: bool) -> Value {
+    let filter = match watch.as_str() {
+        "everything" => Some(filters::everything()),
+        "end" => Some(filters::terminations()),
+        _ => None,
+    };
+    host_answer(spawn_with(
+        manifest,
+        Value::Option {
+            inner_type: ValueType::String,
+            value: Some(Box::new(Value::String(mode))),
+        },
+        wasm,
+        Value::Record {
+            type_name: String::from("spawn-options"),
+            fields: vec![
+                (
+                    String::from("monitor"),
+                    Value::Option {
+                        inner_type: ValueType::String,
+                        value: filter.map(Box::new),
+                    },
+                ),
+                (String::from("wait"), Value::Bool(wait)),
+            ],
+        },
+    ))
+}
+
+#[export(name = "theater:simple/spawn-with-test.kill")]
+fn kill(id: String) -> Value {
+    host_answer(kill_actor(id))
+}
+
+#[export(name = "theater:simple/spawn-with-test.count")]
+fn count() -> Value {
+    let n = EVENTS.with_mut(|events| events.len() as u32);
+    answer(ValueType::U32, Ok(Value::U32(n)))
+}
+
+#[export(name = "theater:simple/spawn-with-test.event")]
+fn event(n: u32) -> Value {
+    let data = EVENTS.with_mut(|events| events.get(n as usize).cloned());
+    answer(
+        ValueType::List(Box::new(ValueType::U8)),
+        data.map(Value::Bytes).ok_or(String::from("no such event")),
+    )
+}

@@ -3,16 +3,32 @@
 //! This module provides the `ActorHandle` type, which serves as the primary interface
 //! for interacting with actors in the Theater system.
 
+use std::time::{Duration, Instant};
+
 use anyhow::Result;
 
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
-use tracing::error;
+use tracing::{error, warn};
 
 use crate::actor::types::{ActorError, ActorOperation, DEFAULT_OPERATION_TIMEOUT};
+use crate::id::TheaterId;
 use crate::pack_bridge::{self, InterfaceHash, Value};
 
 use super::types::{ActorControl, ActorInfo};
+
+/// How long `actor.init` may run before the runtime starts emitting periodic
+/// "init has not returned" warnings.
+///
+/// A self-contained composite can pass every load-time check
+/// (`assert_self_contained`) yet spin or thrash in its packr entry path — the
+/// `composite_abi` decode of the init arg, or the first bundled-allocator
+/// growth — *before* any guest code runs, with no trap and no logs. wasmtime is
+/// configured here without fuel/epoch, so the runtime cannot interrupt such a
+/// loop; this watchdog at least makes the hang **legible** (a loud, periodic
+/// warning naming the spinning actor) instead of the actor silently never
+/// becoming ready. It does not change init's success/failure semantics.
+const INIT_WATCHDOG_WARN_INTERVAL: Duration = Duration::from_secs(30);
 
 /// # ActorHandle
 ///
@@ -49,6 +65,37 @@ impl ActorHandle {
             operation_tx,
             info_tx,
             control_tx,
+        }
+    }
+
+    /// Starts a set-up actor: calls its `theater:simple/actor.init` with
+    /// `init_state`, from which it builds its in-module state, and waits for it.
+    /// An init that fails ends the actor.
+    pub async fn init(&self, actor_id: TheaterId, init_state: Value) -> Result<Value, ActorError> {
+        let started = Instant::now();
+        let init = self.call_function("theater:simple/actor.init".to_string(), init_state);
+        tokio::pin!(init);
+
+        // Warn periodically while init has not returned. A normal init never
+        // trips the timer.
+        let mut watchdog = tokio::time::interval(INIT_WATCHDOG_WARN_INTERVAL);
+        watchdog.tick().await; // first tick is immediate; discard it
+        loop {
+            tokio::select! {
+                result = &mut init => return result,
+                _ = watchdog.tick() => {
+                    warn!(
+                        phase = "runtime.init",
+                        actor_id = %actor_id,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "actor.init has not returned after {}s and the actor is not yet \
+                         serving — the guest may be spinning or thrashing in its entry/init \
+                         (e.g. a runaway composite_abi decode or bundled-allocator growth); \
+                         check for a runaway init",
+                        started.elapsed().as_secs(),
+                    );
+                }
+            }
         }
     }
 

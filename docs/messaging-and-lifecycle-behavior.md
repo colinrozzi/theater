@@ -208,6 +208,18 @@ the host, so the watcher's wasm runs once, at the death. The cause is in
 `plain_monitor_is_terminal_only`, `mutual_plain_monitors_stay_responsive` in
 `theater-tests/tests/supervisor_actor_test.rs`.)
 
+**To watch a child from its very first event, use `runtime.spawn-with`** with
+`monitor: some(pattern)`. A monitor gets no backfill, and `spawn` answers only
+once init is done, so a `monitor-filtered` after it never sees init.
+`spawn-with` sets the child up, subscribes as `monitor-filtered` does, and only
+then calls init: the first event is that call. With `wait: false` it answers as
+soon as init is started, so an init that waits doesn't hold the spawner, and
+`kill-actor` ends it. A failed init is then on the chain, its error and after it
+the terminal event. The watch is made by the caller's own lifecycle handler,
+which the runtime handler reaches through `HandlerContext::monitor`; an actor
+denied that handler is refused the watch. (Ticket t-ffb054d601ce, 2027-01-01;
+tests in `theater-tests/tests/spawn_with_test.rs`.)
+
 **The handler never waits on the watcher's wasm** (ticket 0053 T2,
 2026-11-03). A drainer reads the handler's chain channel continuously,
 matches, stops the caller for a link at once, and queues monitor deliveries;

@@ -2,13 +2,13 @@ use crate::actor::handle::ActorHandle;
 use crate::chain::ChainEvent;
 use crate::config::actor_manifest::HandlerConfig;
 use crate::id::TheaterId;
-use crate::pack_bridge::{PackInstance, TypeHash};
+use crate::pack_bridge::{PackInstance, Pattern, TypeHash};
 use crate::shutdown::{ShutdownController, ShutdownReceiver};
 use anyhow::Result;
 use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::mpsc;
 use tokio::sync::RwLock;
 
@@ -21,6 +21,37 @@ pub type HandlerEventReceiver = mpsc::Receiver<(TheaterId, ChainEvent)>;
 
 /// Shared reference to an actor instance for handlers that need direct store access
 pub type SharedActorInstance = Arc<RwLock<Option<PackInstance>>>;
+
+/// Watches `subject` for one actor: each of its chain events that matches the
+/// pattern goes to the actor's `handle-actor-event`, as with
+/// `lifecycle.monitor-filtered`.
+pub type MonitorFn = dyn Fn(TheaterId, Pattern) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>
+    + Send
+    + Sync;
+
+/// How one actor's other handlers watch an actor for it. Its lifecycle handler
+/// fills this in, so an actor without one can't be given a watch another way.
+/// Handlers register in any order: keep the clone, and read it when called.
+#[derive(Clone, Default)]
+pub struct MonitorSlot(Arc<OnceLock<Box<MonitorFn>>>);
+
+impl MonitorSlot {
+    /// Says how this actor watches another. Only the first call counts.
+    pub fn set(&self, monitor: Box<MonitorFn>) {
+        let _ = self.0.set(monitor);
+    }
+
+    /// `None` if the actor has no lifecycle handler.
+    pub fn get(&self) -> Option<&MonitorFn> {
+        self.0.get().map(|m| m.as_ref())
+    }
+}
+
+impl std::fmt::Debug for MonitorSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "MonitorSlot(set: {})", self.0.get().is_some())
+    }
+}
 
 /// Context passed to handlers during setup, tracking which imports are already satisfied
 /// and providing access to the shutdown controller for handlers that need it.
@@ -38,6 +69,8 @@ pub struct HandlerContext {
     pub theater_tx: Option<mpsc::UnboundedSender<crate::messages::TheaterCommand>>,
     /// Shutdown controller - handlers can subscribe to get shutdown signals
     pub shutdown_controller: Option<ShutdownController>,
+    /// The actor's own way to watch another actor, from its lifecycle handler.
+    pub monitor: MonitorSlot,
 }
 
 impl Default for HandlerContext {
@@ -54,6 +87,7 @@ impl HandlerContext {
             parent_id: None,
             theater_tx: None,
             shutdown_controller: None,
+            monitor: MonitorSlot::default(),
         }
     }
 
@@ -65,6 +99,7 @@ impl HandlerContext {
             parent_id: None,
             theater_tx: None,
             shutdown_controller: Some(shutdown_controller),
+            monitor: MonitorSlot::default(),
         }
     }
 

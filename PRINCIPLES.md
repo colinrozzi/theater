@@ -67,25 +67,35 @@ with the instance, answer it as an error.
 *Decided 2026-12-25, with the one above; #300 stopped arguments of the wrong type ending an
 actor.*
 
-## Nothing an actor waits for on the network should hold up its other callers
+## An actor that waits holds up itself, never the runtime
 
-An actor handles one call at a time, so a host function that waits holds up everyone who
-calls that actor. Where the wait depends on another machine, there is a form that returns
-at once and tells the actor the outcome later, as an event.
+An actor handles one call at a time, so a host function that waits holds up that actor and
+whoever calls it. That's fine. What must never happen is that the whole runtime waits with
+it: every other actor goes on, and the waiting one can still be killed.
 
-**Why:** `tcp.connect` waits up to 10 s for an address that doesn't answer. An actor that
-drives several peers, such as ntwk's syncer, was held up for all of them by one machine
-that was off. An actor per peer also works around that (ntwk PR 23), but then every
-application has to build it.
+**Why:** an actor that simply waits is often the simplest one to write and to read. In
+Colin's words: "the goal is that the entire runtime does not lock up, not that any specific
+actor doesn't wait. I think having actors that wait on things like that actually makes a lot
+of sense and simplifies implementations a lot of the time".
 
-**So:** `tcp.connect-async` answers an id, and `on-connect` gets the connection or the error
-under that id, the way data and accepted connections arrive. An actor with other callers
-uses it; `connect` stays for one that has nothing else to do. What the actor started ends
-with the actor: a connect still under way is dropped and its socket closed.
+**So:** nothing in the runtime's command loop, or in the delivery of events, waits for an
+actor's code or for the network; where something still can
+([docs](docs/messaging-and-lifecycle-behavior.md), "Known gaps"), that's a bug to fix. An
+actor that must go on answering gives the waiting to
+another actor: `runtime.spawn-with`, without `wait`, starts one whose init does the waiting,
+and hands over its chain from the first event. keeper's fetcher of packages is meant to be one. Where
+one actor has many waits at once, a host function may also have a form that returns at once
+and tells the outcome later, as an event: `tcp.connect-async` answers an id, and
+`on-connect` gets the connection or the error under it. That's there for an actor that wants
+it, not something every host function needs. What the actor started ends with the actor: a
+connect still under way is dropped and its socket closed.
 
-*The async connector: Colin, 2026-12-30: "I'm happy with an async connector" (tickets
-t-a5909d and t-6bf7ce). The general rule, the reasons and the shape (one event, the
-connection's own id) were decided in building, ticket t-6bf7ce.*
+*Colin, 2027-01-01 (ticket t-ffb054d601ce), which changes what stood here before, that
+nothing an actor waits for on the network should hold up its other callers. The async
+connector: Colin, 2026-12-30: "I'm happy with an async connector" (tickets t-a5909d and
+t-6bf7ce); its shape was decided in building, ticket t-6bf7ce. `spawn-with`, one function
+with options beside `spawn`, and `spawn` unchanged as a new signature would break every
+built actor that imports it: decided in building, ticket t-ffb054d601ce.*
 
 ## A file in the store is whole or not there
 
