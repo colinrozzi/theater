@@ -106,6 +106,8 @@ async fn spawn_actor(
     let (spawn_tx, spawn_rx) = oneshot::channel();
     theater_tx
         .send(TheaterCommand::SpawnActor {
+            actor_id: None,
+            wait: true,
             wasm_bytes,
             name: Some(name.to_string()),
             manifest: Some(manifest),
@@ -221,6 +223,8 @@ async fn spawn_with_parent(
     let (tx, rx) = oneshot::channel();
     theater_tx
         .send(TheaterCommand::SpawnActor {
+            actor_id: None,
+            wait: true,
             wasm_bytes: wasm,
             name: Some(name.to_string()),
             manifest: Some(manifest),
@@ -343,6 +347,8 @@ async fn spawn_with_init(
     let (tx, rx) = oneshot::channel();
     theater_tx
         .send(TheaterCommand::SpawnActor {
+            actor_id: None,
+            wait: true,
             wasm_bytes: wasm,
             name: Some(name.to_string()),
             manifest: Some(manifest),

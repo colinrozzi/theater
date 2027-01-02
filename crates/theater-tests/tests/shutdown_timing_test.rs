@@ -126,7 +126,9 @@ async fn test_actor_shutdown_timing() {
     info!("=== Spawning actor ===");
     let (spawn_tx, spawn_rx) = oneshot::channel();
     theater_tx
-        .send(TheaterCommand::SetupActor {
+        .send(TheaterCommand::SpawnActor {
+            actor_id: None,
+            wait: true,
             wasm_bytes: wasm_bytes.clone(),
             name: Some("shutdown-test".to_string()),
             manifest: Some(manifest),
@@ -255,7 +257,9 @@ async fn test_multiple_actor_shutdown_timing() {
 
         let (spawn_tx, spawn_rx) = oneshot::channel();
         theater_tx
-            .send(TheaterCommand::SetupActor {
+            .send(TheaterCommand::SpawnActor {
+                actor_id: None,
+                wait: true,
                 wasm_bytes: wasm_bytes.clone(),
                 name: Some(format!("shutdown-test-{}", i)),
                 manifest: Some(manifest),
@@ -394,7 +398,9 @@ async fn test_shutdown_runtime_drains_all_actors() {
         let manifest = create_test_manifest(&format!("shutdown-test-{}", i), wasm_path);
         let (spawn_tx, spawn_rx) = oneshot::channel();
         theater_tx
-            .send(TheaterCommand::SetupActor {
+            .send(TheaterCommand::SpawnActor {
+                actor_id: None,
+                wait: true,
                 wasm_bytes: wasm_bytes.clone(),
                 name: Some(format!("shutdown-test-{}", i)),
                 manifest: Some(manifest),
@@ -550,7 +556,9 @@ async fn test_actor_shutdown_with_runtime_handler() {
     info!("=== Spawning actor with runtime handler ===");
     let (spawn_tx, spawn_rx) = oneshot::channel();
     theater_tx
-        .send(TheaterCommand::SetupActor {
+        .send(TheaterCommand::SpawnActor {
+            actor_id: None,
+            wait: true,
             wasm_bytes: wasm_bytes.clone(),
             name: Some("shutdown-test-runtime".to_string()),
             manifest: Some(manifest),
@@ -703,7 +711,9 @@ async fn test_actor_shutdown_with_all_handlers() {
     info!("=== Spawning actor with all handlers available ===");
     let (spawn_tx, spawn_rx) = oneshot::channel();
     theater_tx
-        .send(TheaterCommand::SetupActor {
+        .send(TheaterCommand::SpawnActor {
+            actor_id: None,
+            wait: true,
             wasm_bytes: wasm_bytes.clone(),
             name: Some("shutdown-test-all-handlers".to_string()),
             manifest: Some(manifest),

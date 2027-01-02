@@ -22,27 +22,31 @@ pub type HandlerEventReceiver = mpsc::Receiver<(TheaterId, ChainEvent)>;
 /// Shared reference to an actor instance for handlers that need direct store access
 pub type SharedActorInstance = Arc<RwLock<Option<PackInstance>>>;
 
-/// Watches `subject` for one actor: each of its chain events that matches the
-/// pattern goes to the actor's `handle-actor-event`, as with
-/// `lifecycle.monitor-filtered`.
-pub type MonitorFn = dyn Fn(TheaterId, Pattern) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>
-    + Send
-    + Sync;
+/// How one actor watches another that is yet to be spawned: each of its chain
+/// events that matches the pattern goes to the actor's `handle-actor-event`, as
+/// with `lifecycle.monitor-filtered`.
+pub trait MonitorUnborn: Send + Sync {
+    /// Enters a watch of `subject`, an id nobody has yet. Its chain is to be
+    /// given the sender: `TheaterCommand::SpawnActor`'s `subscription_tx`.
+    fn enter(&self, subject: TheaterId, filter: Pattern) -> mpsc::Sender<(TheaterId, ChainEvent)>;
+    /// Takes the watch out again, as there is no such actor after all.
+    fn withdraw(&self, subject: TheaterId);
+}
 
 /// How one actor's other handlers watch an actor for it. Its lifecycle handler
 /// fills this in, so an actor without one can't be given a watch another way.
 /// Handlers register in any order: keep the clone, and read it when called.
 #[derive(Clone, Default)]
-pub struct MonitorSlot(Arc<OnceLock<Arc<MonitorFn>>>);
+pub struct MonitorSlot(Arc<OnceLock<Arc<dyn MonitorUnborn>>>);
 
 impl MonitorSlot {
     /// Says how this actor watches another. Only the first call counts.
-    pub fn set(&self, monitor: Box<MonitorFn>) {
-        let _ = self.0.set(monitor.into());
+    pub fn set(&self, monitor: Arc<dyn MonitorUnborn>) {
+        let _ = self.0.set(monitor);
     }
 
     /// `None` if the actor has no lifecycle handler.
-    pub fn get(&self) -> Option<Arc<MonitorFn>> {
+    pub fn get(&self) -> Option<Arc<dyn MonitorUnborn>> {
         self.0.get().cloned()
     }
 }

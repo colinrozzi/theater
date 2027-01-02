@@ -1,0 +1,17 @@
+[package]
+name = "old-spawn-test-actor"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+packr-guest = { version = "0.26", features = ["derive"] }
+packr-abi = { version = "0.26", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true

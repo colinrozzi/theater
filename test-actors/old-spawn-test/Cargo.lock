@@ -133,6 +133,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
+name = "old-spawn-test-actor"
+version = "0.1.0"
+dependencies = [
+ "packr-abi",
+ "packr-guest",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -231,15 +239,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "spawn-with-test-actor"
-version = "0.1.0"
-dependencies = [
- "packr-abi",
- "packr-guest",
- "theater-guest",
-]
-
-[[package]]
 name = "syn"
 version = "2.0.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -259,23 +258,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
-]
-
-[[package]]
-name = "theater-guest"
-version = "0.1.0"
-dependencies = [
- "packr-guest",
- "theater-guest-macros",
-]
-
-[[package]]
-name = "theater-guest-macros"
-version = "0.1.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]

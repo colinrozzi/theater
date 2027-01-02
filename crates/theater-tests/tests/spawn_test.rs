@@ -1,23 +1,32 @@
-//! `runtime.spawn-with`: a spawner that hears its child's events from the very
-//! first, and isn't held by the child's init (ticket t-ffb054d601ce).
+//! `runtime.spawn`, and the command behind it: init comes before any other call,
+//! whoever makes it; a spawner can hear its child's events from the very first,
+//! and isn't held by the child's init (tickets t-ffb054d601ce and t-dec8ec).
 //!
-//! `spawn-with-test` spawns itself, and keeps what it's handed of the child.
+//! `spawn-test` spawns itself, and keeps what it's handed of the child.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use theater::actor::handle::ActorHandle;
-use theater::config::actor_manifest::{HandlerConfig, ManifestConfig};
+use theater::actor::runtime::ActorRuntimeError;
+use theater::chain::ChainEvent;
+use theater::config::actor_manifest::{HandlerConfig, ManifestConfig, ReplayHandlerConfig};
 use theater::config::inheritance::{HandlerInheritance, HandlerPermissionPolicy};
 use theater::config::permissions::RuntimePermissions;
 use theater::events::lifecycle::{ActorLifecycleEvent, TerminationCause};
 use theater::events::wasm::WasmEventData;
 use theater::events::{decode_chain_event_payload, ChainEventPayload};
-use theater::handler::HandlerRegistry;
+use theater::handler::{
+    Handler, HandlerContext, HandlerEventReceiver, HandlerRegistry, SharedActorInstance,
+};
 use theater::id::TheaterId;
 use theater::messages::{default_init_state, TheaterCommand};
-use theater::pack_bridge::{Value, ValueType};
+use theater::pack_bridge::{HostImports, Value, ValueType};
+use theater::shutdown::ShutdownReceiver;
 use theater::utils::ResourceCache;
+use theater::SpawnError;
 use theater_handler_lifecycle::LifecycleHandler;
 use theater_handler_rpc::RpcHandler;
 use theater_handler_runtime::{RuntimeHandler, RuntimeHostConfig};
@@ -38,11 +47,11 @@ const CHILD: &str = "name = \"child\"\nversion = \"0.1.0\"\npackage = \"child\"\
 fn wasm() -> Vec<u8> {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../test-actors/spawn-with-test/target/wasm32-unknown-unknown/release/spawn_with_test_actor.wasm"
+        "/../../test-actors/spawn-test/target/wasm32-unknown-unknown/release/spawn_test_actor.wasm"
     );
     std::fs::read(path).unwrap_or_else(|e| {
         panic!(
-            "read {path}: {e}. Build it: cd test-actors/spawn-with-test && \
+            "read {path}: {e}. Build it: cd test-actors/spawn-test && \
              cargo build --release --target wasm32-unknown-unknown"
         )
     })
@@ -74,8 +83,14 @@ async fn spawner_with(grant: RuntimePermissions, handlers: Vec<HandlerConfig>) -
 
 /// A runtime, by where its commands go. It ends with its last actor.
 fn runtime() -> mpsc::UnboundedSender<TheaterCommand> {
+    runtime_and(|_| ())
+}
+
+/// A runtime with handlers more.
+fn runtime_and(more: impl FnOnce(&mut HandlerRegistry)) -> mpsc::UnboundedSender<TheaterCommand> {
     let (tx, rx) = mpsc::unbounded_channel::<TheaterCommand>();
     let mut registry = HandlerRegistry::new();
+    more(&mut registry);
     // One of the logs is a line of 5 MiB, which cargo prints if the test fails,
     // and GitHub's runner hangs on.
     let quiet = SelfHandler::new(SelfHostConfig {}, tx.clone(), None).with_show_logs(false);
@@ -112,6 +127,8 @@ async fn spawner_in(
 ) -> Spawner {
     let (spawn_tx, spawn_rx) = oneshot::channel();
     tx.send(TheaterCommand::SpawnActor {
+        actor_id: None,
+        wait: true,
         wasm_bytes: wasm(),
         name: Some("spawner".into()),
         manifest: Some(ManifestConfig {
@@ -153,7 +170,7 @@ async fn spawner_in(
 
 impl Spawner {
     async fn call(&self, function: &str, args: Vec<Value>) -> Result<Value, String> {
-        let name = format!("theater:simple/spawn-with-test.{function}");
+        let name = format!("theater:simple/spawn-test.{function}");
         self.handle
             .call_function(name, Value::Tuple(args))
             .await
@@ -324,9 +341,8 @@ async fn a_spawner_killed_meanwhile_leaves_no_child_without_init() {
             let _ = response_rx.await;
         };
         let _ = tokio::join!(spawner.spawn("", watch, false), killed_late);
-        tokio::time::sleep(Duration::from_millis(50)).await;
         for (child, handle) in spawner.others().await {
-            let count = "theater:simple/spawn-with-test.count".to_string();
+            let count = "theater:simple/spawn-test.count".to_string();
             let answer = timeout(SOON, handle.call_function(count, Value::Tuple(vec![]))).await;
             assert!(
                 matches!(answer, Ok(Ok(_))),
@@ -459,4 +475,295 @@ async fn refused_without_the_grant_or_a_lifecycle_handler() {
         "{why}"
     );
     unwatching.spawn("", "none", true).await.unwrap();
+}
+
+/// What a host starts: `spawn-test`, which answers when it's told to (`wait`).
+fn start(
+    tx: &mpsc::UnboundedSender<TheaterCommand>,
+    actor_id: Option<TheaterId>,
+    wasm_bytes: Vec<u8>,
+    handlers: Vec<HandlerConfig>,
+    init_state: Value,
+    wait: bool,
+) -> (
+    oneshot::Receiver<Result<TheaterId, SpawnError>>,
+    mpsc::Receiver<(TheaterId, ChainEvent)>,
+) {
+    let (response_tx, answer) = oneshot::channel();
+    let (subscription_tx, events) = mpsc::channel(64);
+    tx.send(TheaterCommand::SpawnActor {
+        actor_id,
+        wasm_bytes,
+        name: Some("started".into()),
+        manifest: Some(ManifestConfig {
+            handlers,
+            ..ManifestConfig::from_toml_str(CHILD).unwrap()
+        }),
+        init_state,
+        wait,
+        response_tx,
+        subscription_tx: Some(subscription_tx),
+        parent_id: None,
+    })
+    .unwrap();
+    (answer, events)
+}
+
+fn mode(mode: &str) -> Value {
+    Value::String(mode.into())
+}
+
+async fn state_of(
+    tx: &mpsc::UnboundedSender<TheaterCommand>,
+    actor_id: TheaterId,
+) -> Result<Value, String> {
+    let (response_tx, response_rx) = oneshot::channel();
+    tx.send(TheaterCommand::GetActorState {
+        actor_id,
+        response_tx,
+    })
+    .unwrap();
+    let state = timeout(SOON, response_rx).await.expect("no state");
+    state.unwrap().map_err(|e| e.to_string())
+}
+
+/// Someone who hears of each birth, and at once asks the newborn for its state
+/// or calls it, comes after its init. Before init both trap, which ends it.
+async fn who_hears_of_a_birth_comes_after_init() {
+    let spawner = spawner().await;
+    let (births_tx, mut births) = mpsc::channel(64);
+    let subscribe = TheaterCommand::SubscribeToSpawns {
+        event_tx: births_tx,
+    };
+    spawner.commands.send(subscribe).unwrap();
+    for round in 0..20 {
+        let ask_state_first = round % 2 == 0;
+        let watch = if round % 4 < 2 { "everything" } else { "none" };
+        let stranger = async {
+            let (id, ..) = timeout(SOON, births.recv()).await.unwrap().unwrap();
+            let call = async {
+                let (response_tx, response_rx) = oneshot::channel();
+                let ask = TheaterCommand::GetActorHandle {
+                    actor_id: id,
+                    response_tx,
+                };
+                spawner.commands.send(ask).unwrap();
+                let handle = response_rx.await.unwrap().expect("born, so there");
+                let count = "theater:simple/spawn-test.count".to_string();
+                handle
+                    .call_function(count, Value::Tuple(vec![]))
+                    .await
+                    .map_err(|e| e.to_string())
+            };
+            if ask_state_first {
+                let state = state_of(&spawner.commands, id).await;
+                (id, state, call.await)
+            } else {
+                let called = call.await;
+                (id, state_of(&spawner.commands, id).await, called)
+            }
+        };
+        let (spawned, (id, state, called)) =
+            tokio::join!(spawner.spawn("", watch, false), stranger);
+        assert_eq!(spawned, Ok(id.to_string()), "round {round}");
+        assert_eq!(state, Ok(Value::U32(0)), "round {round}");
+        assert_eq!(called, Ok(Value::U32(0)), "round {round}");
+        spawner.kill(&id.to_string()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn who_hears_of_a_birth_comes_after_init_on_one_thread() {
+    who_hears_of_a_birth_comes_after_init().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn who_hears_of_a_birth_comes_after_init_with_1_worker() {
+    who_hears_of_a_birth_comes_after_init().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn who_hears_of_a_birth_comes_after_init_with_2_workers() {
+    who_hears_of_a_birth_comes_after_init().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn who_hears_of_a_birth_comes_after_init_with_8_workers() {
+    who_hears_of_a_birth_comes_after_init().await
+}
+
+/// An id that an actor has is refused, and that actor goes on as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_id_thats_taken_is_refused() {
+    let tx = runtime();
+    let id = TheaterId::generate();
+    let (answer, mut events) = start(&tx, Some(id), wasm(), vec![], mode(""), true);
+    assert_eq!(answer.await.unwrap().unwrap(), id);
+
+    let (answer, mut none) = start(&tx, Some(id), wasm(), vec![], mode(""), true);
+    let refused = answer.await.unwrap();
+    assert!(
+        matches!(refused, Err(SpawnError::IdTaken(taken)) if taken == id),
+        "{refused:?}"
+    );
+    assert!(none.recv().await.is_none(), "nothing was made for it");
+
+    assert_eq!(state_of(&tx, id).await, Ok(Value::U32(0)));
+    let mut seen = vec![];
+    while let Ok(event) = events.try_recv() {
+        seen.push(event);
+    }
+    assert!(seen.len() >= 2, "its chain is still its own: {seen:?}");
+}
+
+/// Ends its actor while it is set up, if the actor's manifest names it.
+struct EndsItInSetup(bool);
+
+impl Handler for EndsItInSetup {
+    fn create_instance(&self, config: Option<&HandlerConfig>) -> Box<dyn Handler> {
+        Box::new(EndsItInSetup(self.0 || config.is_some()))
+    }
+    fn setup(
+        &mut self,
+        actor: ActorHandle,
+        _instance: SharedActorInstance,
+        _shutdown: ShutdownReceiver,
+        _events: HandlerEventReceiver,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>> {
+        if self.0 {
+            // on a thread of its own: this one sleeps
+            let here = tokio::runtime::Handle::current();
+            std::thread::spawn(move || here.block_on(actor.shutdown()));
+            // So that it has ended before its setup is done.
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        Box::pin(async { Ok(()) })
+    }
+    fn register_host_functions(
+        &mut self,
+        _imports: &mut HostImports,
+        _ctx: &mut HandlerContext,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn name(&self) -> &str {
+        "ends-it"
+    }
+    fn imports(&self) -> Option<Vec<String>> {
+        Some(vec![])
+    }
+    fn exports(&self) -> Option<Vec<String>> {
+        Some(vec![])
+    }
+}
+
+/// Whatever a start fails by, nothing stays: no actor, no chain (or the id would
+/// be taken), no sender of the watch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_start_leaves_nothing() {
+    let no_chain = ReplayHandlerConfig {
+        chain: "/no/such/chain.json".into(),
+    };
+    let broken_handler = vec![HandlerConfig::new("replay", no_chain)];
+    let ends_it = vec![HandlerConfig::unit("ends-it")];
+    // no list of bytes has a string in it
+    let unencodable = Value::List {
+        elem_type: ValueType::U8,
+        items: vec![Value::String("no byte".into())],
+    };
+    let old_spawn = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../test-actors/old-spawn-test/target/wasm32-unknown-unknown/release/old_spawn_test_actor.wasm"
+    ))
+    .expect("build test-actors/old-spawn-test");
+
+    let tx = runtime_and(|handlers| handlers.register(EndsItInSetup(false)));
+    // it keeps the runtime up
+    let (answer, _events) = start(&tx, None, wasm(), vec![], mode(""), true);
+    let first = answer.await.unwrap().unwrap();
+
+    for (what, wasm_bytes, handlers, init_state) in [
+        ("its handlers", wasm(), broken_handler, mode("")),
+        ("its initial state", wasm(), vec![], unencodable),
+        ("its wasm", b"no wasm".to_vec(), vec![], mode("")),
+        ("the old spawn", old_spawn, vec![], mode("")),
+        ("its end in setup", wasm(), ends_it, mode("")),
+    ] {
+        let id = TheaterId::generate();
+        let (answer, mut events) = start(&tx, Some(id), wasm_bytes, handlers, init_state, false);
+        let failed = timeout(SOON, answer).await.unwrap().unwrap();
+        let as_expected = match what {
+            "its handlers" => matches!(failed, Err(SpawnError::HandlerRegistry(_))),
+            "its initial state" => matches!(failed, Err(SpawnError::InitState(_))),
+            "its wasm" => matches!(
+                failed,
+                Err(SpawnError::Setup(
+                    ActorRuntimeError::WasmInstantiationFailed { .. }
+                ))
+            ),
+            "the old spawn" => matches!(
+                failed,
+                Err(SpawnError::Setup(
+                    ActorRuntimeError::InterfaceHashMismatch { .. }
+                ))
+            ),
+            _ => matches!(failed, Err(SpawnError::NotStarted(_))),
+        };
+        assert!(as_expected, "{what}: {failed:?}");
+        let event = timeout(SOON, events.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{what}: the watch's sender is kept"));
+        assert!(event.is_none(), "{what}: {event:?}");
+
+        // Its task may still have to report its end.
+        let started = Instant::now();
+        loop {
+            let (answer, _events) = start(&tx, Some(id), wasm(), vec![], mode(""), true);
+            match answer.await.unwrap() {
+                Ok(_) => break,
+                Err(SpawnError::IdTaken(_)) if started.elapsed() < SOON => {
+                    tokio::time::sleep(Duration::from_millis(10)).await
+                }
+                other => panic!("{what}: {other:?}"),
+            }
+        }
+        let (response_tx, response_rx) = oneshot::channel();
+        tx.send(TheaterCommand::TerminateActor {
+            actor_id: id,
+            response_tx,
+        })
+        .unwrap();
+        let _ = response_rx.await;
+    }
+    assert_eq!(state_of(&tx, first).await, Ok(Value::U32(0)));
+}
+
+/// An actor's state is asked for in its turn: after an init that waits. That
+/// holds up who asks, and nobody else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_state_that_waits_for_init_doesnt_hold_the_runtime() {
+    let spawner = spawner().await;
+    let (address, _held) = silent().await;
+    let waiting = spawner
+        .spawn(&format!("connect:{address}"), "none", false)
+        .await
+        .unwrap();
+    let (response_tx, mut state) = oneshot::channel();
+    spawner
+        .commands
+        .send(TheaterCommand::GetActorState {
+            actor_id: waiting.parse().unwrap(),
+            response_tx,
+        })
+        .unwrap();
+    timeout(SOON, spawner.spawn("", "none", true))
+        .await
+        .expect("the runtime is held")
+        .unwrap();
+    assert!(state.try_recv().is_err(), "a state before init");
+    timeout(SOON, spawner.kill(&waiting))
+        .await
+        .expect("the runtime is held")
+        .unwrap();
+    assert!(timeout(SOON, state).await.unwrap().unwrap().is_err());
 }

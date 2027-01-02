@@ -112,6 +112,8 @@ async fn runtime() -> Actor {
     let (tx, rx) = oneshot::channel();
     theater_tx
         .send(TheaterCommand::SpawnActor {
+            actor_id: None,
+            wait: true,
             wasm_bytes: wasm(),
             name: Some("trap-test".to_string()),
             manifest: Some(manifest()),

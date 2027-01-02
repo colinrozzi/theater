@@ -5,9 +5,9 @@
 //! primitive — there is no separate supervisor handler and no view scope; the
 //! runtime is flat and every op names its target actor by id.
 //!
-//! - `spawn` / `spawn-and-wait` — create an actor (setup + init) (mutate or children)
-//! - `spawn-with` — the same, with options: watch the child from its first event,
-//!   and answer without waiting for its init (mutate or children)
+//! - `spawn` — create an actor (setup + init), watched from its first event if
+//!   the caller asks, and answer once its init is done or without waiting for it
+//!   (mutate or children)
 //! - `list-actors` — every actor in the runtime (inspect), or its own children (children)
 //! - `get-actor-status` / `-state` / `-manifest` (id) — live single-actor reads (inspect, or children for its own)
 //! - `stop-actor` / `kill-actor` (id) — lifecycle control (mutate, or children for its own)
@@ -36,12 +36,8 @@
 use serde::{Deserialize, Serialize};
 use theater::actor::handle::ActorHandle;
 use theater::actor::runtime::ActorRuntimeError;
-use theater::actor::types::ActorError;
-use theater::chain::ChainEvent;
 use theater::config::permissions::RuntimePermissions;
-use theater::events::lifecycle::{ActorLifecycleEvent, TerminationCause};
-use theater::events::{decode_chain_event_payload, ChainEventPayload};
-use theater::handler::{Handler, HandlerContext, MonitorFn, SharedActorInstance};
+use theater::handler::{Handler, HandlerContext, SharedActorInstance};
 use theater::messages::{default_init_state, TheaterCommand};
 use theater::shutdown::ShutdownReceiver;
 use theater::utils::{resolve_reference, resolve_reference_cached, ResourceCache};
@@ -57,7 +53,6 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use theater::id::TheaterId;
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
@@ -103,7 +98,7 @@ pub enum RuntimeError {
 }
 
 /// Why a spawn failed — the structured payload of `runtime-error.spawn-failed`.
-/// Every distinguishable way a `spawn`/`spawn-and-wait` can fail gets its own
+/// Every distinguishable way a `spawn` can fail gets its own
 /// case so the calling actor can react to the cause instead of substring-
 /// matching a string. `Display` detail is preserved as the payload.
 #[derive(Debug, Error)]
@@ -133,16 +128,6 @@ pub enum SpawnFailure {
     /// The actor's `init` export returned an error or trapped.
     #[error("init failed: {0}")]
     InitFailed(String),
-    /// (spawn-and-wait) the child actor panicked while we waited for it.
-    #[error("child panicked: {0}")]
-    ChildPanicked(String),
-    /// The child was stopped by something else, while spawn-and-wait waited for
-    /// it or before spawn-with could start it.
-    #[error("child stopped externally: {0}")]
-    ChildStopped(String),
-    /// (spawn-and-wait) the child did not complete within the timeout.
-    #[error("timeout: {0}")]
-    Timeout(String),
     /// A spawn-time host-internal failure the actor can't act on. Detail preserved.
     #[error("internal: {0}")]
     Internal(String),
@@ -159,10 +144,7 @@ impl From<SpawnFailure> for Value {
             SpawnFailure::MissingInterface(m) => (5, "missing-interface", m),
             SpawnFailure::MissingMetadata(m) => (6, "missing-metadata", m),
             SpawnFailure::InitFailed(m) => (7, "init-failed", m),
-            SpawnFailure::ChildPanicked(m) => (8, "child-panicked", m),
-            SpawnFailure::ChildStopped(m) => (9, "child-stopped", m),
-            SpawnFailure::Timeout(m) => (10, "timeout", m),
-            SpawnFailure::Internal(m) => (11, "internal", m),
+            SpawnFailure::Internal(m) => (8, "internal", m),
         };
         Value::Variant {
             type_name: "spawn-failure".to_string(),
@@ -184,6 +166,9 @@ impl From<SpawnError> for SpawnFailure {
                 "actor setup task ended without reporting a result".to_string(),
             ),
             SpawnError::Init(err) => SpawnFailure::InitFailed(err.to_string()),
+            e @ (SpawnError::IdTaken(_) | SpawnError::InitState(_) | SpawnError::NotStarted(_)) => {
+                SpawnFailure::Internal(e.to_string())
+            }
             SpawnError::Setup(setup) => {
                 let detail = setup.to_string();
                 match setup {
@@ -259,7 +244,7 @@ fn built_in_only(perms: &Option<RuntimePermissions>) -> bool {
     perms.as_ref().is_some_and(|p| p.built_in_only)
 }
 
-/// Enforce spawn / spawn-and-wait / spawn-with: `mutate`, or `children`.
+/// Enforce spawn: `mutate`, or `children`.
 fn require_spawn(perms: &Option<RuntimePermissions>) -> Result<(), RuntimeError> {
     let p = perms
         .as_ref()
@@ -502,216 +487,10 @@ impl Handler for RuntimeHandler {
             .clone()
             .ok_or_else(|| anyhow::anyhow!("theater_tx not set in HandlerContext"))?;
 
-        // spawn: func(manifest, init-state, wasm-bytes) -> result<string, runtime-error>  (mutate or children)
+        // spawn: func(manifest, init-state, wasm-bytes, options) -> result<string, runtime-error>  (mutate or children)
         imports.define(
             "theater:simple/runtime",
             "spawn",
-            pact_result_host_fn({
-                let permissions = permissions.clone();
-                let children = children.clone();
-                let resource_cache = resource_cache.clone();
-                let built_in = built_in.clone();
-                let theater_tx = theater_tx.clone();
-                move |input: Value| {
-                    let permissions = permissions.clone();
-                    let children = children.clone();
-                    let resource_cache = resource_cache.clone();
-                    let built_in = built_in.clone();
-                    let theater_tx = theater_tx.clone();
-                    async move {
-                        require_spawn(&permissions)?;
-                        let (manifest_path, init_state_override, provided_wasm_bytes) = match input
-                        {
-                            Value::Tuple(mut args) if args.len() == 3 => {
-                                let wasm_bytes = parse_optional_bytes(&args[2]);
-                                let init_state_override = match args.remove(1) {
-                                    Value::Option { value: None, .. } => None,
-                                    Value::Option {
-                                        value: Some(inner), ..
-                                    } => Some(*inner),
-                                    _ => {
-                                        return Err(Value::from(RuntimeError::InvalidArgument(
-                                            "init-state must be option<value>".to_string(),
-                                        )))
-                                    }
-                                };
-                                let manifest = match args.remove(0) {
-                                    Value::String(s) => s,
-                                    _ => {
-                                        return Err(Value::from(RuntimeError::InvalidArgument(
-                                            "invalid manifest argument".to_string(),
-                                        )))
-                                    }
-                                };
-                                (manifest, init_state_override, wasm_bytes)
-                            }
-                            _ => {
-                                return Err(Value::from(RuntimeError::InvalidArgument(
-                                    "expected (manifest, option<value>, option<list<u8>>)"
-                                        .to_string(),
-                                )))
-                            }
-                        };
-
-                        let manifest = load_manifest(&manifest_path).await?;
-                        let wasm_bytes = resolve_wasm(
-                            &manifest,
-                            provided_wasm_bytes,
-                            &built_in,
-                            resource_cache.as_deref(),
-                            built_in_only(&permissions),
-                        )
-                        .await?;
-
-                        let name = Some(manifest.name.clone());
-                        let init_state = resolve_init_state(init_state_override, &manifest);
-                        let (response_tx, response_rx) = oneshot::channel();
-                        let cmd = TheaterCommand::SpawnActor {
-                            wasm_bytes,
-                            name,
-                            manifest: Some(manifest),
-                            init_state,
-                            response_tx,
-                            subscription_tx: None,
-                            // This actor is spawned by the calling actor.
-                            parent_id: Some(id),
-                        };
-                        if theater_tx.send(cmd).is_err() {
-                            return Err(Value::from(RuntimeError::RuntimeUnavailable));
-                        }
-                        match response_rx.await {
-                            Ok(Ok(actor_id)) => {
-                                children.lock().unwrap().insert(actor_id);
-                                Ok(Value::String(actor_id.to_string()))
-                            }
-                            Ok(Err(e)) => Err(Value::from(RuntimeError::SpawnFailed(
-                                SpawnFailure::from(e),
-                            ))),
-                            Err(_) => Err(Value::from(RuntimeError::RuntimeUnavailable)),
-                        }
-                    }
-                }
-            }),
-        );
-
-        // spawn-and-wait: func(manifest, init-state, wasm-bytes, timeout-ms) -> result<option<list<u8>>, runtime-error>  (mutate or children)
-        imports.define(
-            "theater:simple/runtime",
-            "spawn-and-wait",
-            pact_result_host_fn({
-                let permissions = permissions.clone();
-                let children = children.clone();
-                let resource_cache = resource_cache.clone();
-                let built_in = built_in.clone();
-                let theater_tx = theater_tx.clone();
-                move |input: Value| {
-                    let permissions = permissions.clone();
-                    let children = children.clone();
-                    let resource_cache = resource_cache.clone();
-                    let built_in = built_in.clone();
-                    let theater_tx = theater_tx.clone();
-                    async move {
-                        require_spawn(&permissions)?;
-                        let (manifest_path, init_state_override, provided_wasm_bytes, timeout_ms) = match input {
-                            Value::Tuple(mut args) if args.len() == 4 => {
-                                let timeout_ms = parse_optional_u64(&args[3]);
-                                let wasm_bytes = parse_optional_bytes(&args[2]);
-                                let init_state_override = match args.remove(1) {
-                                    Value::Option { value: None, .. } => None,
-                                    Value::Option { value: Some(inner), .. } => Some(*inner),
-                                    _ => return Err(Value::from(RuntimeError::InvalidArgument("init-state must be option<value>".to_string()))),
-                                };
-                                let manifest = match args.remove(0) {
-                                    Value::String(s) => s,
-                                    _ => return Err(Value::from(RuntimeError::InvalidArgument("invalid manifest argument".to_string()))),
-                                };
-                                (manifest, init_state_override, wasm_bytes, timeout_ms)
-                            }
-                            _ => return Err(Value::from(RuntimeError::InvalidArgument("expected (manifest, option<value>, option<list<u8>>, option<u64>)".to_string()))),
-                        };
-
-                        let manifest = load_manifest(&manifest_path).await?;
-                        let wasm_bytes = resolve_wasm(&manifest, provided_wasm_bytes, &built_in, resource_cache.as_deref(), built_in_only(&permissions)).await?;
-
-                        // Subscribe to the child's chain AT SPAWN (subscription_tx
-                        // registers before init, so the terminal event can't be
-                        // missed).
-                        let (ev_tx, mut ev_rx) = mpsc::channel::<(TheaterId, ChainEvent)>(64);
-                        let name = Some(manifest.name.clone());
-                        let init_state = resolve_init_state(init_state_override, &manifest);
-                        let (response_tx, response_rx) = oneshot::channel();
-                        let cmd = TheaterCommand::SpawnActor {
-                            wasm_bytes,
-                            name,
-                            manifest: Some(manifest),
-                            init_state,
-                            response_tx,
-                            subscription_tx: Some(ev_tx),
-                            parent_id: Some(id),
-                        };
-                        if theater_tx.send(cmd).is_err() {
-                            return Err(Value::from(RuntimeError::RuntimeUnavailable));
-                        }
-
-                        let actor_id = match response_rx.await {
-                            Ok(Ok(id)) => id,
-                            Ok(Err(e)) => return Err(Value::from(RuntimeError::SpawnFailed(SpawnFailure::from(e)))),
-                            Err(_) => return Err(Value::from(RuntimeError::RuntimeUnavailable)),
-                        };
-                        // a child while it runs; it leaves the set when the wait ends
-                        children.lock().unwrap().insert(actor_id);
-
-                        // Drain the child's chain until its terminal event, then
-                        // map the cause to spawn-and-wait's result.
-                        let await_terminal = async {
-                            while let Some((_, event)) = ev_rx.recv().await {
-                                match decode_chain_event_payload(&event.data) {
-                                    Some(ChainEventPayload::Lifecycle(
-                                        ActorLifecycleEvent::Terminated { cause },
-                                    )) => return Some(cause),
-                                    _ => continue,
-                                }
-                            }
-                            None
-                        };
-                        let wait_result = if let Some(ms) = timeout_ms {
-                            tokio::time::timeout(Duration::from_millis(ms), await_terminal).await
-                        } else {
-                            Ok(await_terminal.await)
-                        };
-
-                        children.lock().unwrap().remove(&actor_id);
-                        match wait_result {
-                            Ok(Some(TerminationCause::Completed { final_state })) => {
-                                Ok(option_bytes_to_value(final_state))
-                            }
-                            Ok(Some(TerminationCause::Panicked { error })) => {
-                                Err(Value::from(RuntimeError::SpawnFailed(SpawnFailure::ChildPanicked(format!("child actor {} panicked: {}", actor_id, error)))))
-                            }
-                            Ok(Some(cause)) => {
-                                Err(Value::from(RuntimeError::SpawnFailed(SpawnFailure::ChildStopped(format!("child actor {} was stopped ({:?})", actor_id, cause)))))
-                            }
-                            Ok(None) => {
-                                Err(Value::from(RuntimeError::Internal(format!("child actor {} chain closed before terminating", actor_id))))
-                            }
-                            Err(_) => {
-                                let (stop_tx, _) = oneshot::channel();
-                                let _ = theater_tx.send(TheaterCommand::StopActor {
-                                    actor_id,
-                                    response_tx: stop_tx,
-                                });
-                                Err(Value::from(RuntimeError::SpawnFailed(SpawnFailure::Timeout(format!("timeout waiting for child actor {} to complete", actor_id)))))
-                            }
-                        }
-                    }
-                }
-            }),
-        );
-
-        // spawn-with: func(manifest, init-state, wasm-bytes, options) -> result<string, runtime-error>  (mutate or children)
-        imports.define(
-            "theater:simple/runtime",
-            "spawn-with",
             pact_result_host_fn({
                 let permissions = permissions.clone();
                 let children = children.clone();
@@ -728,7 +507,7 @@ impl Handler for RuntimeHandler {
                     let monitor = monitor.clone();
                     async move {
                         require_spawn(&permissions)?;
-                        let args = parse_spawn_with(input)?;
+                        let args = parse_spawn(input)?;
                         // Before anything is spawned: a watch that can't be had
                         // leaves nothing behind.
                         let watch = match args.filter {
@@ -754,37 +533,54 @@ impl Handler for RuntimeHandler {
                         .await?;
                         let init_state = resolve_init_state(args.init_state, &manifest);
 
-                        // In a task of its own, so that it's done to the end
-                        // even if the caller is killed meanwhile: a child that
-                        // was set up gets its init.
-                        let (child, init) = tokio::spawn(set_up_and_init(
-                            theater_tx,
-                            children.clone(),
-                            id,
-                            manifest,
-                            wasm_bytes,
-                            init_state,
-                            watch,
-                        ))
-                        .await
-                        .map_err(|e| RuntimeError::Internal(e.to_string()))??;
-                        if args.wait {
-                            if let Err(e) = init.await {
-                                children.lock().unwrap().remove(&child);
-                                return Err(Value::from(RuntimeError::SpawnFailed(
-                                    SpawnFailure::InitFailed(e.to_string()),
-                                )));
+                        // The child's id is made here, so that the watch is there
+                        // before the child: its chain has the sender from the start.
+                        let child = TheaterId::generate();
+                        let (watch, subscription_tx) = match watch {
+                            Some((monitor, filter)) => {
+                                let events = monitor.enter(child, filter);
+                                (Some(monitor), Some(events))
                             }
-                        } else {
-                            // An init that fails ends the child, which is how
-                            // the caller hears, if it watches.
-                            tokio::spawn(async move {
-                                if let Err(e) = init.await {
-                                    error!("Actor {} init failed: {}", child, e);
-                                }
-                            });
+                            None => (None, None),
+                        };
+                        let (response_tx, response_rx) = oneshot::channel();
+                        // Once this is sent the runtime does it all, even if the
+                        // caller is killed meanwhile.
+                        let sent = theater_tx.send(TheaterCommand::SpawnActor {
+                            actor_id: Some(child),
+                            wasm_bytes,
+                            name: Some(manifest.name.clone()),
+                            manifest: Some(manifest),
+                            init_state,
+                            wait: args.wait,
+                            response_tx,
+                            subscription_tx,
+                            parent_id: Some(id),
+                        });
+                        let spawned = match sent {
+                            Ok(()) => response_rx.await.ok(),
+                            Err(_) => None,
+                        };
+                        // After a failed init the watch stays: the child was
+                        // there, and its terminal event is still to come.
+                        if let Some(monitor) = watch {
+                            if !matches!(spawned, Some(Ok(_) | Err(SpawnError::Init(_)))) {
+                                monitor.withdraw(child);
+                            }
                         }
-                        Ok(Value::String(child.to_string()))
+                        match spawned {
+                            Some(Ok(_)) => {
+                                children.lock().unwrap().insert(child);
+                                Ok(Value::String(child.to_string()))
+                            }
+                            Some(Err(e @ SpawnError::InitState(_))) => {
+                                Err(Value::from(RuntimeError::InvalidArgument(e.to_string())))
+                            }
+                            Some(Err(e)) => Err(Value::from(RuntimeError::SpawnFailed(
+                                SpawnFailure::from(e),
+                            ))),
+                            None => Err(Value::from(RuntimeError::RuntimeUnavailable)),
+                        }
                     }
                 }
             }),
@@ -1217,81 +1013,8 @@ fn parse_target(input: Value) -> Result<TheaterId, Value> {
     }
 }
 
-/// Set a child up, watch it, then call its init: its chain is empty until then,
-/// so the watch misses nothing. Once this returns, init is first in the child's
-/// queue, whoever calls it next. What it returns is the child, and init's result
-/// to come.
-async fn set_up_and_init(
-    theater_tx: mpsc::UnboundedSender<TheaterCommand>,
-    children: Children,
-    parent: TheaterId,
-    manifest: ManifestConfig,
-    wasm_bytes: Vec<u8>,
-    init_state: Value,
-    watch: Option<(Arc<MonitorFn>, Pattern)>,
-) -> Result<
-    (
-        TheaterId,
-        impl Future<Output = Result<Value, ActorError>> + Send,
-    ),
-    RuntimeError,
-> {
-    let (response_tx, response_rx) = oneshot::channel();
-    theater_tx
-        .send(TheaterCommand::SetupActor {
-            wasm_bytes,
-            name: Some(manifest.name.clone()),
-            manifest: Some(manifest),
-            init_state: default_init_state(),
-            response_tx,
-            subscription_tx: None,
-            parent_id: Some(parent),
-        })
-        .map_err(|_| RuntimeError::RuntimeUnavailable)?;
-    let child = response_rx
-        .await
-        .map_err(|_| RuntimeError::RuntimeUnavailable)?
-        .map_err(|e| RuntimeError::SpawnFailed(SpawnFailure::from(e)))?;
-
-    // Anything with the grant may stop it already.
-    let stopped = |why: String| {
-        RuntimeError::SpawnFailed(SpawnFailure::ChildStopped(format!(
-            "actor {child} was stopped before its init: {why}"
-        )))
-    };
-    if let Some((monitor, filter)) = watch {
-        if let Err(why) = monitor(child, filter).await {
-            // The child is gone, or the caller is: then it goes too, as it
-            // would wait for an init for good.
-            let (response_tx, _) = oneshot::channel();
-            let _ = theater_tx.send(TheaterCommand::TerminateActor {
-                actor_id: child,
-                response_tx,
-            });
-            return Err(stopped(why));
-        }
-    }
-    let (handle_tx, handle_rx) = oneshot::channel();
-    theater_tx
-        .send(TheaterCommand::GetActorHandle {
-            actor_id: child,
-            response_tx: handle_tx,
-        })
-        .map_err(|_| RuntimeError::RuntimeUnavailable)?;
-    let handle = handle_rx
-        .await
-        .map_err(|_| RuntimeError::RuntimeUnavailable)?
-        .ok_or_else(|| stopped("it is gone".into()))?;
-    let init = handle
-        .init(child, init_state)
-        .await
-        .map_err(|e| stopped(e.to_string()))?;
-    children.lock().unwrap().insert(child);
-    Ok((child, init))
-}
-
-/// `spawn-with`'s arguments.
-struct SpawnWith {
+/// `spawn`'s arguments.
+struct SpawnArgs {
     manifest: String,
     init_state: Option<Value>,
     wasm_bytes: Option<Vec<u8>>,
@@ -1301,7 +1024,7 @@ struct SpawnWith {
     wait: bool,
 }
 
-fn parse_spawn_with(input: Value) -> Result<SpawnWith, RuntimeError> {
+fn parse_spawn(input: Value) -> Result<SpawnArgs, RuntimeError> {
     let invalid = |what: &str| RuntimeError::InvalidArgument(what.to_string());
     let args: [Value; 4] = match input {
         Value::Tuple(args) => args.try_into().ok(),
@@ -1338,7 +1061,7 @@ fn parse_spawn_with(input: Value) -> Result<SpawnWith, RuntimeError> {
             }
         }
     }
-    Ok(SpawnWith {
+    Ok(SpawnArgs {
         manifest,
         init_state: init_state.map(|v| *v),
         wasm_bytes: parse_optional_bytes(&wasm_bytes),
@@ -1430,23 +1153,6 @@ fn resolve_init_state(override_state: Option<Value>, manifest: &ManifestConfig) 
     }
 }
 
-/// Convert Option<Vec<u8>> to a Pack Value matching option<list<u8>>
-fn option_bytes_to_value(data: Option<Vec<u8>>) -> Value {
-    match data {
-        Some(bytes) => Value::Option {
-            inner_type: ValueType::List(Box::new(ValueType::U8)),
-            value: Some(Box::new(Value::List {
-                elem_type: ValueType::U8,
-                items: bytes.into_iter().map(Value::U8).collect(),
-            })),
-        },
-        None => Value::Option {
-            inner_type: ValueType::List(Box::new(ValueType::U8)),
-            value: None,
-        },
-    }
-}
-
 /// Parse an optional byte list from a Pack Value
 fn parse_optional_bytes(value: &Value) -> Option<Vec<u8>> {
     match value {
@@ -1466,19 +1172,6 @@ fn parse_optional_bytes(value: &Value) -> Option<Vec<u8>> {
                 None
             }
         }
-        _ => None,
-    }
-}
-
-/// Parse an optional u64 from a Pack Value
-fn parse_optional_u64(value: &Value) -> Option<u64> {
-    match value {
-        Value::Option {
-            value: Some(inner), ..
-        } => match inner.as_ref() {
-            Value::U64(n) => Some(*n),
-            _ => None,
-        },
         _ => None,
     }
 }
@@ -1705,8 +1398,12 @@ mod tests {
         tokio::spawn(async move {
             while let Some(cmd) = rx.recv().await {
                 match cmd {
-                    TheaterCommand::SpawnActor { response_tx, .. } => {
-                        let id = TheaterId::generate();
+                    TheaterCommand::SpawnActor {
+                        actor_id,
+                        response_tx,
+                        ..
+                    } => {
+                        let id = actor_id.unwrap_or_else(TheaterId::generate);
                         l.lock().unwrap().push(id);
                         let _ = response_tx.send(Ok(id));
                     }
@@ -1780,6 +1477,10 @@ mod tests {
     }
 
     fn spawn_args(manifest: &str) -> Value {
+        spawn_with(manifest, None)
+    }
+
+    fn spawn_with(manifest: &str, monitor: Option<Value>) -> Value {
         Value::Tuple(vec![
             Value::String(manifest.to_string()),
             Value::Option {
@@ -1789,6 +1490,19 @@ mod tests {
             Value::Option {
                 inner_type: ValueType::List(Box::new(ValueType::U8)),
                 value: Some(Box::new(Value::Bytes(b"wasm".to_vec()))),
+            },
+            Value::Record {
+                type_name: "spawn-options".to_string(),
+                fields: vec![
+                    (
+                        "monitor".to_string(),
+                        Value::Option {
+                            inner_type: ValueType::String,
+                            value: monitor.map(Box::new),
+                        },
+                    ),
+                    ("wait".to_string(), Value::Bool(true)),
+                ],
             },
         ])
     }
@@ -1965,6 +1679,109 @@ mod tests {
         );
         assert_eq!(live.lock().unwrap().len(), 3);
         assert_eq!(call(&f1, "stop-actor", child).await.0, "ok");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Says what was entered, and what of it was withdrawn.
+    #[derive(Default)]
+    struct Watches(Mutex<(Vec<TheaterId>, Vec<TheaterId>)>);
+
+    impl theater::handler::MonitorUnborn for Watches {
+        fn enter(
+            &self,
+            subject: TheaterId,
+            _filter: Pattern,
+        ) -> mpsc::Sender<(TheaterId, theater::chain::ChainEvent)> {
+            self.0.lock().unwrap().0.push(subject);
+            mpsc::channel(1).0
+        }
+        fn withdraw(&self, subject: TheaterId) {
+            self.0.lock().unwrap().1.push(subject);
+        }
+    }
+
+    /// A child's watch is entered under its id before the child is asked for. It
+    /// is withdrawn if there never was one, and kept for the terminal event of
+    /// one whose init failed.
+    #[tokio::test]
+    async fn a_refused_spawn_takes_its_watch_back() {
+        use theater::actor::types::ActorError;
+        let dir = std::env::temp_dir().join(format!("runtime-watch-{}", TheaterId::generate()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join("manifest.toml");
+        std::fs::write(
+            &manifest,
+            "name = \"child\"\nversion = \"0.1.0\"\npackage = \"child\"\n",
+        )
+        .unwrap();
+
+        type Answer = fn(TheaterId) -> Option<std::result::Result<TheaterId, SpawnError>>;
+        let cases: [(&str, Answer, bool); 5] = [
+            ("ok", |id| Some(Ok(id)), false),
+            (
+                "spawn-failed",
+                |_| Some(Err(SpawnError::Init(ActorError::Returned("no".into())))),
+                false,
+            ),
+            (
+                "spawn-failed",
+                |_| Some(Err(SpawnError::HandlerRegistry("no".into()))),
+                true,
+            ),
+            (
+                "invalid-argument",
+                |_| Some(Err(SpawnError::InitState(ActorError::SerializationError))),
+                true,
+            ),
+            ("runtime-unavailable", |_| None, true),
+        ];
+        for (case, answer, withdrawn) in cases {
+            let (tx, mut rx) = mpsc::unbounded_channel::<TheaterCommand>();
+            let asked = tokio::spawn(async move {
+                let Some(TheaterCommand::SpawnActor {
+                    actor_id: Some(id),
+                    subscription_tx: Some(_),
+                    response_tx,
+                    ..
+                }) = rx.recv().await
+                else {
+                    panic!("no spawn with an id and a watch")
+                };
+                if let Some(answer) = answer(id) {
+                    let _ = response_tx.send(answer);
+                }
+                id
+            });
+            let mut h = RuntimeHandler::new(
+                RuntimeHostConfig {},
+                Some(RuntimePermissions {
+                    children: true,
+                    ..Default::default()
+                }),
+            )
+            .fresh();
+            let mut imports = theater::pack_bridge::HostImports::new();
+            let mut ctx = HandlerContext::new();
+            ctx.actor_id = Some(TheaterId::generate());
+            ctx.theater_tx = Some(tx);
+            let watches = Arc::new(Watches::default());
+            ctx.monitor.set(watches.clone());
+            h.register_host_functions(&mut imports, &mut ctx).unwrap();
+            let fns = imports
+                .imports()
+                .iter()
+                .map(|i| (i.function.clone(), i.func.clone()))
+                .collect();
+
+            let args = spawn_with(
+                &manifest.to_string_lossy(),
+                Some(theater::pack_bridge::Value::from(Pattern::any())),
+            );
+            assert_eq!(call(&fns, "spawn", args).await.0, case);
+            let child = asked.await.unwrap();
+            let gone = if withdrawn { vec![child] } else { vec![] };
+            assert_eq!(*watches.0.lock().unwrap(), (vec![child], gone), "{case}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

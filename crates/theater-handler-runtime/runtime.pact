@@ -27,15 +27,16 @@ interface runtime {
     // on the wire.
     type actor-id = string;
 
-    // What `spawn-with` does besides spawning.
+    // How to spawn.
     record spawn-options {
         // `some(filter)`: the caller monitors the new actor from its first
         // event, the call of its init, as `lifecycle.monitor-filtered` with
         // that filter would (a serialized packr_abi::Pattern). Needs the
         // caller's own lifecycle handler, and is ended by `unmonitor`.
         monitor: option<value>,
-        // true: answer once init is done, as `spawn` does; a failed init is
-        // `init-failed`. false: answer with the id as soon as init is started.
+        // true: answer once init is done, however long it takes; a failed init
+        // is `init-failed`. false: answer with the id as soon as init is queued,
+        // so that one that waits, on the network say, doesn't hold the caller.
         // How init went is then on the actor's chain: its result, or its error
         // and then the terminal event, as a failed init ends the actor.
         wait: bool,
@@ -66,33 +67,24 @@ interface runtime {
         missing-interface(string),  // no handler provides a required interface (grant?)
         missing-metadata(string),   // actor has no __pack_types — not a valid Pack actor
         init-failed(string),        // the actor's own init export errored or trapped
-        child-panicked(string),     // (spawn-and-wait) the child panicked while waited on
-        child-stopped(string),      // the child was stopped externally (while spawn-and-wait waited, or before spawn-with started its init)
-        timeout(string),            // (spawn-and-wait) the child didn't finish in time
         internal(string),           // spawn-time host-internal failure (detail preserved)
     }
 
     exports {
-        // Spawn an actor (setup + init). The runtime sets it up and immediately
-        // calls its `theater:simple/actor.init` export; the returned id is only
-        // valid once init completes. The new actor is a child of the caller.
+        // Spawn an actor: set it up, and call its `theater:simple/actor.init`
+        // export before anyone else can call it. The new actor is a child of the
+        // caller, and outlives it: a caller that ends, even in this call, doesn't
+        // end what it spawned. To be told how the actor ends, monitor it.
         //
         // init-state:
         //   - `none`   -> use the actor's `manifest.initial_state`.
         //   - `some(v)` -> use exactly v (even `some(none)` is an explicit
         //                  override that suppresses the manifest fallback).
+        //   An actor whose manifest has a replay handler gets no init from here:
+        //   the recorded one is replayed.
         // wasm-bytes: optional; if absent, loaded from manifest.package.
-        // Mutate.
-        spawn: func(manifest: string, init-state: option<value>, wasm-bytes: option<list<u8>>) -> result<string, runtime-error>
-
-        // Spawn (setup + init) and block until the actor's init completes.
-        // Same `init-state` semantics as `spawn`. timeout-ms: optional. Mutate.
-        spawn-and-wait: func(manifest: string, init-state: option<value>, wasm-bytes: option<list<u8>>, timeout-ms: option<u64>) -> result<option<list<u8>>, runtime-error>
-
-        // Spawn, with options. The first three arguments are `spawn`'s. An init
-        // that waits for something, on the network say, doesn't hold the caller
-        // if `wait` is false, and `kill-actor` ends it. Mutate.
-        spawn-with: func(manifest: string, init-state: option<value>, wasm-bytes: option<list<u8>>, options: spawn-options) -> result<string, runtime-error>
+        // Mutate, or children.
+        spawn: func(manifest: string, init-state: option<value>, wasm-bytes: option<list<u8>>, options: spawn-options) -> result<string, runtime-error>
 
         // Every actor in the runtime, as (id, name, parent-id). Inspect.
         list-actors: func() -> result<list<actor-info>, runtime-error>

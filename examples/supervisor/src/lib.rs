@@ -1,12 +1,11 @@
 //! `supervisor` — spawn a child actor and learn when it dies.
 //!
 //! On init this actor spawns a child from a manifest (here the sibling `hello`
-//! example) via `theater:simple/runtime.spawn`, then `theater:simple/lifecycle.monitor`s
+//! example) via `theater:simple/runtime.spawn`, asking in the same call to monitor
 //! it. When the child terminates the lifecycle handler invokes this actor's
 //! `handle-actor-event` with the child's terminal event. That's the whole
 //! supervision model in one actor now that actor-management is a runtime
-//! primitive (there is no separate supervisor interface, and spawn no longer
-//! auto-monitors — you attach a monitor explicitly). State lives inside the
+//! primitive (there is no separate supervisor interface). State lives inside the
 //! module now (`docs/in-module-state.md`); this actor holds none.
 //!
 //! The `spawn-failure` / `runtime-error` types below mirror
@@ -21,10 +20,16 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use packr_guest::{export, import, pack_types, Value, ValueType};
+use theater_guest::filters;
 
 packr_guest::setup_guest!();
 
 pack_types! {
+    record spawn-options {
+        monitor: option<value>,
+        wait: bool,
+    }
+
     variant spawn-failure {
         bad-manifest(string),
         wasm-fetch(string),
@@ -34,9 +39,6 @@ pack_types! {
         missing-interface(string),
         missing-metadata(string),
         init-failed(string),
-        child-panicked(string),
-        child-stopped(string),
-        timeout(string),
         internal(string),
     }
 
@@ -54,10 +56,7 @@ pack_types! {
             log: func(msg: string),
         }
         theater:simple/runtime {
-            spawn: func(manifest: string, init-state: option<value>, wasm-bytes: option<list<u8>>) -> result<string, runtime-error>,
-        }
-        theater:simple/lifecycle {
-            monitor: func(subject: string) -> result<_, string>,
+            spawn: func(manifest: string, init-state: option<value>, wasm-bytes: option<list<u8>>, options: spawn-options) -> result<string, runtime-error>,
         }
     }
     exports {
@@ -74,10 +73,8 @@ fn runtime_spawn(
     manifest: String,
     init_state: Option<Value>,
     wasm_bytes: Option<Vec<u8>>,
+    options: Value,
 ) -> Value;
-
-#[import(module = "theater:simple/lifecycle", name = "monitor")]
-fn lifecycle_monitor(subject: String) -> Result<(), String>;
 
 /// `result<_, string>::ok(())` — no state to return.
 fn ok_unit() -> Value {
@@ -94,19 +91,27 @@ fn init(_config: Value) -> Value {
     // Spawn the sibling `hello` example as our child. (Run this from the
     // `examples/` dir, with hello built, for the path to resolve.) `None` for
     // init-state and wasm-bytes — the packr-guest macro marshals Rust `Option`.
-    match runtime_spawn(String::from("hello/manifest.toml"), None, None) {
-        Value::Variant { tag: 0, payload, .. } => match payload.into_iter().next() {
-            Some(Value::String(id)) => {
-                log(format!("supervisor: spawned child {}", id));
-                // Attach a monitor so the child's terminal event is delivered
-                // to our handle-actor-event (spawn no longer auto-monitors).
-                if let Err(e) = lifecycle_monitor(id) {
-                    log(format!("supervisor: monitor failed: {}", e));
-                }
-            }
+    let options = Value::Record {
+        type_name: String::from("spawn-options"),
+        fields: alloc::vec![
+            // Its end, whenever it comes, is delivered to our handle-actor-event.
+            (
+                String::from("monitor"),
+                Value::Option {
+                    inner_type: ValueType::String,
+                    value: Some(Box::new(filters::terminations())),
+                },
+            ),
+            // The answer comes once the child's init is done.
+            (String::from("wait"), Value::Bool(true)),
+        ],
+    };
+    match runtime_spawn(String::from("hello/manifest.toml"), None, None, options) {
+        Value::Result { value: Ok(id), .. } => match *id {
+            Value::String(id) => log(format!("supervisor: spawned child {}", id)),
             _ => log(String::from("supervisor: spawned child (id unavailable)")),
         },
-        _ => log(String::from("supervisor: spawn failed")),
+        other => log(format!("supervisor: spawn failed: {:?}", other)),
     }
     ok_unit()
 }

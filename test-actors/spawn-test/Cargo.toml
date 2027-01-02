@@ -1,5 +1,5 @@
 [package]
-name = "spawn-with-test-actor"
+name = "spawn-test-actor"
 version = "0.1.0"
 edition = "2021"
 

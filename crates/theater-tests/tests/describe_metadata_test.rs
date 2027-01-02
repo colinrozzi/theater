@@ -171,6 +171,8 @@ async fn describe_metadata_matches_compiled_module() {
     let (spawn_tx, spawn_rx) = oneshot::channel();
     theater_tx
         .send(TheaterCommand::SpawnActor {
+            actor_id: None,
+            wait: true,
             wasm_bytes,
             name: Some("pact-contract-test".to_string()),
             manifest: Some(manifest("pact-contract-test", &path)),
@@ -285,6 +287,8 @@ async fn spawn(
     let (tx, rx) = oneshot::channel();
     theater_tx
         .send(TheaterCommand::SpawnActor {
+            actor_id: None,
+            wait: true,
             wasm_bytes,
             name: Some(name.to_string()),
             manifest: Some(m),

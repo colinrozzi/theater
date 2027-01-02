@@ -12,6 +12,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 use tracing::{error, warn};
 
+use crate::actor::runtime::INIT_EXPORT;
 use crate::actor::types::{ActorError, ActorOperation, DEFAULT_OPERATION_TIMEOUT};
 use crate::id::TheaterId;
 use crate::pack_bridge::{self, InterfaceHash, Value};
@@ -31,35 +32,21 @@ use super::types::{ActorControl, ActorInfo};
 /// becoming ready. It does not change init's success/failure semantics.
 const INIT_WATCHDOG_WARN_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Waits for a queued call's answer.
+/// The answer to a queued call, whenever it comes.
 async fn call_answer(
     answer: oneshot::Receiver<Result<Vec<u8>, ActorError>>,
 ) -> Result<Value, ActorError> {
-    match timeout(DEFAULT_OPERATION_TIMEOUT, answer).await {
-        Ok(result) => match result {
-            Ok(inner) => {
-                let result_bytes = inner?;
-                if result_bytes.is_empty() {
-                    Ok(pack_bridge::Value::Tuple(vec![]))
-                } else {
-                    pack_bridge::decode_value(&result_bytes).map_err(|e| {
-                        error!("Failed to decode result: {}", e);
-                        ActorError::SerializationError
-                    })
-                }
-            }
-            Err(e) => {
-                error!("Channel closed while waiting for response: {:?}", e);
-                Err(ActorError::ChannelClosed)
-            }
-        },
-        Err(_) => {
-            error!("Operation timed out after {:?}", DEFAULT_OPERATION_TIMEOUT);
-            Err(ActorError::OperationTimeout(
-                DEFAULT_OPERATION_TIMEOUT.as_secs(),
-            ))
-        }
+    let result_bytes = answer.await.map_err(|e| {
+        error!("Channel closed while waiting for response: {:?}", e);
+        ActorError::ChannelClosed
+    })??;
+    if result_bytes.is_empty() {
+        return Ok(pack_bridge::Value::Tuple(vec![]));
     }
+    pack_bridge::decode_value(&result_bytes).map_err(|e| {
+        error!("Failed to decode result: {}", e);
+        ActorError::SerializationError
+    })
 }
 
 /// # ActorHandle
@@ -100,20 +87,30 @@ impl ActorHandle {
         }
     }
 
-    /// Starts a set-up actor: calls its `theater:simple/actor.init` with
-    /// `init_state`, from which it builds its in-module state. Once this
-    /// returns, the call is queued, ahead of any that come later; what it
-    /// returns is init's result, to wait for or not. An init that fails ends
-    /// the actor.
-    pub async fn init(
+    /// Queues a set-up actor's `theater:simple/actor.init`, with its encoded
+    /// initial state. For the runtime, before anyone else can reach the actor.
+    /// It doesn't wait, not even for room: the queue is empty then, and where it
+    /// isn't open the actor has ended. What it returns is init's result, to wait
+    /// for or not, without a time limit. An init that fails ends the actor.
+    pub(crate) fn init(
         &self,
         actor_id: TheaterId,
-        init_state: Value,
+        init_state: Vec<u8>,
     ) -> Result<impl Future<Output = Result<Value, ActorError>> + Send + 'static, ActorError> {
         let started = Instant::now();
-        let answer = self
-            .queue_call("theater:simple/actor.init".to_string(), &init_state)
-            .await?;
+        let (response_tx, answer) = oneshot::channel();
+        self.operation_tx
+            .try_send(ActorOperation::CallFunctionPack {
+                name: INIT_EXPORT.to_string(),
+                params: init_state,
+                response_tx,
+            })
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Closed(_) => ActorError::ChannelClosed,
+                mpsc::error::TrySendError::Full(_) => {
+                    ActorError::UnexpectedError("its queue is full before its init".to_string())
+                }
+            })?;
         Ok(async move {
             let init = call_answer(answer);
             tokio::pin!(init);
@@ -154,24 +151,12 @@ impl ActorHandle {
     /// * `Ok(Value)` - The return value from the function call as a Pack `Value`.
     /// * `Err(ActorError)` - An error occurred during the function call.
     pub async fn call_function(&self, name: String, params: Value) -> Result<Value, ActorError> {
-        call_answer(self.queue_call(name, &params).await?).await
-    }
-
-    /// Puts a call on the actor's queue. Its answer comes on the receiver.
-    async fn queue_call(
-        &self,
-        name: String,
-        params: &Value,
-    ) -> Result<oneshot::Receiver<Result<Vec<u8>, ActorError>>, ActorError> {
         let (tx, rx) = oneshot::channel();
 
-        let params_bytes = pack_bridge::encode_value(params).map_err(|e| {
+        let params_bytes = pack_bridge::encode_value(&params).map_err(|e| {
             error!("Failed to encode params: {}", e);
             ActorError::SerializationError
         })?;
-        // NB: for actor.init the params here are the EMPTY tuple — the actor's
-        // `state` is prepended later in pack_bridge::call_function_with_value,
-        // which is where the init-input encode-dump lives (the real decoder input).
 
         self.operation_tx
             .send(ActorOperation::CallFunctionPack {
@@ -185,7 +170,14 @@ impl ActorHandle {
                 ActorError::ChannelClosed
             })?;
 
-        Ok(rx)
+        timeout(DEFAULT_OPERATION_TIMEOUT, call_answer(rx))
+            .await
+            .unwrap_or_else(|_| {
+                error!("Operation timed out after {:?}", DEFAULT_OPERATION_TIMEOUT);
+                Err(ActorError::OperationTimeout(
+                    DEFAULT_OPERATION_TIMEOUT.as_secs(),
+                ))
+            })
     }
 
     /// Call a function with pre-encoded Pack ABI params, discarding the return value.
@@ -248,8 +240,8 @@ impl ActorHandle {
     pub async fn get_state(&self) -> Result<Value, ActorError> {
         let (tx, rx) = oneshot::channel();
 
-        self.info_tx
-            .send(ActorInfo::GetState { response_tx: tx })
+        self.operation_tx
+            .send(ActorOperation::GetState { response_tx: tx })
             .await
             .map_err(|e| {
                 error!("Failed to send GetState operation: {}", e);

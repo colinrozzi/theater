@@ -333,20 +333,15 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
                     response_tx,
                 } => {
                     debug!("Getting state for actor: {:?}", actor_id);
-                    match self.get_actor_state(actor_id).await {
-                        Ok(state) => {
-                            let _ = response_tx.send(Ok(state));
-                        }
-                        Err(e) => {
-                            let _ = response_tx.send(Err(e));
-                        }
-                    }
+                    self.get_actor_state(actor_id, response_tx);
                 }
                 TheaterCommand::SpawnActor {
+                    actor_id,
                     wasm_bytes,
                     name,
                     manifest,
                     init_state,
+                    wait,
                     response_tx,
                     subscription_tx,
                     parent_id,
@@ -354,34 +349,12 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
                     let actor_name = name.clone().unwrap_or_else(|| "<unnamed>".to_string());
                     debug!("Processing SpawnActor command for: {}", actor_name);
                     self.spawn_actor(
+                        actor_id,
                         wasm_bytes,
                         name,
                         manifest,
                         init_state,
-                        /* call_init = */ true,
-                        subscription_tx,
-                        parent_id,
-                        response_tx,
-                    )
-                    .await;
-                }
-                TheaterCommand::SetupActor {
-                    wasm_bytes,
-                    name,
-                    manifest,
-                    init_state,
-                    response_tx,
-                    subscription_tx,
-                    parent_id,
-                } => {
-                    let actor_name = name.clone().unwrap_or_else(|| "<unnamed>".to_string());
-                    debug!("Processing SetupActor command for: {}", actor_name);
-                    self.spawn_actor(
-                        wasm_bytes,
-                        name,
-                        manifest,
-                        init_state,
-                        /* call_init = */ false,
+                        wait,
                         subscription_tx,
                         parent_id,
                         response_tx,
@@ -487,7 +460,7 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
                     if self.actors.is_empty() {
                         // The actor set is transiently empty, but a reused runtime
                         // (stop the last actor, then immediately spawn the next)
-                        // enqueues that next SpawnActor/SetupActor *before* this
+                        // enqueues that next SpawnActor *before* this
                         // completion is processed. Exiting here would drop the
                         // already-queued command and fail its caller with a
                         // `RecvError`. Only auto-exit when the queue is genuinely
@@ -803,45 +776,27 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
         }
     }
 
-    /// Spawns a new actor from WASM bytes.
+    /// Starts an actor: see [`TheaterCommand::SpawnActor`], whose fields these are.
     ///
-    /// ## Parameters
+    /// All of it but init itself is one turn of the command loop, in this order:
+    /// set up, queue init, register, announce, answer. Only this loop gives
+    /// others a handle to the actor, and only once it's registered, so nobody can
+    /// queue a call before init. (The actor's own handlers get a handle in setup,
+    /// and only keep it until the guest asks for something; the replay handler
+    /// calls at once, and then there's no init from here.)
     ///
-    /// * `wasm_bytes` - The WASM module bytes to instantiate
-    /// * `name` - Optional actor name for debugging/logging
-    /// * `manifest` - Optional manifest for handler configs, replay settings, etc.
-    /// * `supervisor_tx` - Optional channel for supervisor to receive lifecycle events
-    /// * `subscription_tx` - Optional channel to subscribe to all actor events
-    ///
-    /// ## Returns
-    ///
-    /// * `Ok(TheaterId)` - The ID of the newly spawned actor
-    /// * `Err(anyhow::Error)` - An error occurred during actor spawn
-    ///
-    /// ## Implementation Notes
-    ///
-    /// This method handles the entire process of spawning a new actor, including:
-    /// - Creating communication channels
-    /// - Spawning the actor runtime in a new task
-    /// - Registering the actor with the runtime
-    ///
-    /// If no manifest is provided, the actor uses global handler defaults.
-    /// Set up an actor (and optionally fire its init).
-    ///
-    /// `response_tx` is fired by this function or the detached init task
-    /// it spawns — never by the caller. This is what unblocks the runtime
-    /// command loop: when `call_init = true`, the init RPC runs in a
-    /// detached tokio task so the runtime can return to processing other
-    /// commands (notably another `SpawnActor` issued from inside the
-    /// just-spawned actor's `init`, via `supervisor.spawn`).
+    /// The loop never waits for init: it runs in the actor's own task, and a
+    /// task here tells its outcome. So an init may spawn actors itself. If the
+    /// caller is gone meanwhile, the actor is started all the same.
     #[allow(clippy::too_many_arguments)]
     async fn spawn_actor(
         &mut self,
+        actor_id: Option<TheaterId>,
         wasm_bytes: Vec<u8>,
         name: Option<String>,
         manifest: Option<ManifestConfig>,
         init_state: Value,
-        call_init: bool,
+        wait: bool,
         subscription_tx: Option<Sender<(TheaterId, ChainEvent)>>,
         parent_id: Option<TheaterId>,
         response_tx: oneshot::Sender<std::result::Result<TheaterId, SpawnError>>,
@@ -849,6 +804,27 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
         let actor_name = name.unwrap_or_else(|| "<unnamed>".to_string());
         debug!("Starting actor spawn process for: {}", actor_name);
         debug!("WASM bytes: {} bytes", wasm_bytes.len());
+
+        // What can be refused, before anything is made.
+        let actor_id = actor_id.unwrap_or_else(TheaterId::generate);
+        // An actor's chain is there from its setup until it is finalized, a
+        // failed setup's too.
+        if self.chains.contains_key(&actor_id) || self.actors.contains_key(&actor_id) {
+            let _ = response_tx.send(Err(SpawnError::IdTaken(actor_id)));
+            return;
+        }
+        let init_state = match crate::pack_bridge::encode_value(&init_state) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                error!(
+                    "Failed to encode the initial state of {}: {}",
+                    actor_name, e
+                );
+                let _ =
+                    response_tx.send(Err(SpawnError::InitState(ActorError::SerializationError)));
+                return;
+            }
+        };
 
         // Create a shutdown controller for this specific actor
         let mut shutdown_controller = ShutdownController::new();
@@ -865,8 +841,6 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
         let _shutdown_receiver_clone = shutdown_receiver;
         let _actor_sender = mailbox_tx.clone();
 
-        let actor_id = TheaterId::generate();
-        debug!("Initializing actor runtime");
         debug!("Starting actor runtime");
 
         let chain = Arc::new(RwLock::new(StateChain::new(actor_id)));
@@ -957,12 +931,16 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
             Ok(b) => b,
             Err(e) => {
                 error!("Failed to build handler registry: {}", e);
+                // No task was started that would report its end, and with it
+                // have this removed.
+                self.chains.remove(&actor_id);
                 let _ = response_tx.send(Err(SpawnError::HandlerRegistry(format!("{}", e))));
                 return;
             }
         };
         handler_registry.set_parent_id(parent_id);
         let handler_names = handler_registry.names();
+        let replays = handler_registry.is_replay_mode();
 
         // Start the actor in a detached task. The pack runtime (and the
         // wasmtime Engine inside it) is shared across every spawn —
@@ -1022,13 +1000,31 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
             }
         };
 
-        // Create ActorHandle for lifecycle notification before moving channels.
-        // Also used to fire actor.init below when `call_init` is true.
-        let actor_handle = crate::actor::handle::ActorHandle::new(
-            operation_tx.clone(),
-            info_tx.clone(),
-            control_tx.clone(),
-        );
+        // Init is first in the queue, as nobody has the actor's handle yet.
+        let init = if replays {
+            None
+        } else {
+            let handle = crate::actor::handle::ActorHandle::new(
+                operation_tx.clone(),
+                info_tx.clone(),
+                control_tx.clone(),
+            );
+            match handle.init(actor_id, init_state) {
+                Ok(init) => Some(init),
+                // One of its handlers ended it in setup. It isn't in `actors`,
+                // so `TerminateActor` can't reach it: see that it ends. Its task
+                // then reports that, and its chain is removed.
+                Err(e) => {
+                    error!("Actor {} can't be given its init: {}", actor_id, e);
+                    let (ended_tx, _) = oneshot::channel();
+                    let _ = control_tx.try_send(ActorControl::Terminate {
+                        response_tx: ended_tx,
+                    });
+                    let _ = response_tx.send(Err(SpawnError::NotStarted(e)));
+                    return;
+                }
+            }
+        };
 
         let process = ActorProcess {
             actor_id,
@@ -1066,35 +1062,34 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
                 )
             });
         }
-        // Setup is complete; the actor is reachable by RPC. From here on we
-        // must not hold the runtime command loop. For `call_init = false`,
-        // fire response_tx immediately and return. For `call_init = true`,
-        // detach the init RPC into a tokio task and let response_tx fire
-        // there — that's what lets supervisor.spawn-from-inside-init work
-        // (the new SpawnActor command for the child can be picked up by the
-        // command loop while the parent's init is still mid-flight).
-        if call_init {
-            // Fire-and-forget: the init task detaches (dropping the handle does not
-            // cancel it on the native driver), so response_tx fires from inside it.
-            let _init_task = self.executor.spawn(Box::pin(async move {
-                let result = match actor_handle.init(actor_id, init_state).await {
-                    Ok(result) => result.await,
-                    Err(e) => Err(e),
-                };
-                match result {
-                    Ok(_) => {
-                        debug!("Actor {} init completed", actor_id);
-                        let _ = response_tx.send(Ok(actor_id));
-                    }
-                    Err(e) => {
-                        error!("Actor {} init failed: {}", actor_id, e);
-                        let _ = response_tx.send(Err(SpawnError::Init(e)));
-                    }
-                }
-            }));
+
+        // From here on init is the actor's own affair: the loop goes on.
+        let Some(init) = init else {
+            let _ = response_tx.send(Ok(actor_id));
+            return;
+        };
+        let waiting = if wait {
+            Some(response_tx)
         } else {
             let _ = response_tx.send(Ok(actor_id));
-        }
+            None
+        };
+        // Detached: dropping the handle doesn't cancel it on the native driver.
+        let _init_task = self.executor.spawn(Box::pin(async move {
+            let result = match init.await {
+                Ok(_) => {
+                    debug!("Actor {} init completed", actor_id);
+                    Ok(actor_id)
+                }
+                Err(e) => {
+                    error!("Actor {} init failed: {}", actor_id, e);
+                    Err(SpawnError::Init(e))
+                }
+            };
+            if let Some(response_tx) = waiting {
+                let _ = response_tx.send(result);
+            }
+        }));
     }
 
     async fn handle_actor_error(&mut self, actor_id: TheaterId, error: ActorError) -> Result<()> {
@@ -1222,24 +1217,31 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
         Ok(())
     }
 
-    async fn get_actor_state(&self, actor_id: TheaterId) -> Result<Value> {
-        if let Some(proc) = self.actors.get(&actor_id) {
-            // Send a message to get the actor's state
-            let (tx, rx) = oneshot::channel();
-            proc.info_tx
-                .send(ActorInfo::GetState { response_tx: tx })
-                .await?;
-
-            match rx.await {
-                Ok(state) => Ok(state?),
-                Err(e) => Err(anyhow::anyhow!("Failed to receive state: {}", e)),
-            }
-        } else {
-            // The error here needs to be anyhow::Error since that's what the function returns
-            Err(anyhow::Error::new(TheaterRuntimeError::ActorNotFound(
+    /// Asks the actor for its state, and answers once it does, off the command
+    /// loop: it's a call of the actor's, in its turn, which may be after an init
+    /// or another call that waits.
+    fn get_actor_state(&self, actor_id: TheaterId, response_tx: oneshot::Sender<Result<Value>>) {
+        let Some(proc) = self.actors.get(&actor_id) else {
+            let _ = response_tx.send(Err(anyhow::Error::new(TheaterRuntimeError::ActorNotFound(
                 actor_id,
-            )))
-        }
+            ))));
+            return;
+        };
+        let operation_tx = proc.operation_tx.clone();
+        let _answers = self.executor.spawn(Box::pin(async move {
+            let (tx, rx) = oneshot::channel();
+            let asked = operation_tx
+                .send(ActorOperation::GetState { response_tx: tx })
+                .await;
+            let state = match asked {
+                Ok(()) => match rx.await {
+                    Ok(state) => state.map_err(anyhow::Error::new),
+                    Err(e) => Err(anyhow::anyhow!("Failed to receive state: {}", e)),
+                },
+                Err(_) => Err(anyhow::Error::new(ActorError::ChannelClosed)),
+            };
+            let _ = response_tx.send(state);
+        }));
     }
 
     // Get status of a specific channel

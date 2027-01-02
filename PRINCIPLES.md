@@ -81,7 +81,7 @@ of sense and simplifies implementations a lot of the time".
 **So:** nothing in the runtime's command loop, or in the delivery of events, waits for an
 actor's code or for the network; where something still can
 ([docs](docs/messaging-and-lifecycle-behavior.md), "Known gaps"), that's a bug to fix. An
-actor that must go on answering gives the waiting to another actor: `runtime.spawn-with`,
+actor that must go on answering gives the waiting to another actor: `runtime.spawn`,
 without `wait`, starts one whose init does the waiting, and hands over its chain from the
 first event. Keeper's fetcher of packages is to be one. Where one actor has many waits at
 once, a host function may also have a form that returns at once and tells the outcome later,
@@ -94,9 +94,30 @@ its socket closed.
 t-ffb054d601ce). That changes what stood here before, that nothing an actor waits for on the
 network should hold up its other callers. The rules under "So" were decided in building, same
 ticket. The async connector: Colin, 2026-12-30: "I'm happy with an async connector" (tickets
-t-a5909d and t-6bf7ce); its shape was decided in building, ticket t-6bf7ce. `spawn-with`, one
-function with options beside `spawn`, and `spawn` unchanged as a new signature would break
-every built actor that imports it: decided in building, ticket t-ffb054d601ce.*
+t-a5909d and t-6bf7ce); its shape was decided in building, ticket t-6bf7ce.*
+
+## There is one way to start an actor, and its init comes first
+
+`runtime.spawn` is the only function that starts an actor, and `SpawnActor` the only command
+behind it. The runtime puts init on the new actor's queue before it registers or announces
+the actor, so no call comes before init, whoever makes it.
+
+**Why:** how an actor starts is what everything else relies on. With several functions and two
+commands, each order of steps had its own gaps: an actor could be found and called before its
+init, or be left without one. In Colin's words: "I think the rebuilds are worth it, they are
+within our control and simplicity and clarity in things like the spawn path are of the utmost
+importance".
+
+**So:** something new about starting is an option of `spawn`, not a function beside it. That
+changes its signature, so an actor built on the old one is refused at setup, and is rebuilt.
+Nobody can ask for an actor without init; only a manifest with a replay handler leaves it out,
+as the recorded init is replayed. What runs an actor's code goes through its queue, `get-state`
+too. `spawn` doesn't wait for a child's end: whoever wants to know of it monitors the child.
+
+*One function, and the rebuilds: Colin, 2027-01-01, in the words above. Not waiting for the
+end: Colin, same day: "yes, lets drop the wait fo rthe end!" The order of the steps, and that
+a replay manifest alone leaves init out, come from the plan and its review, which Colin
+approved (ticket t-dec8ec).*
 
 ## A file in the store is whole or not there
 

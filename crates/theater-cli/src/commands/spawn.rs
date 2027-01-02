@@ -33,7 +33,7 @@ pub enum EventFormat {
     Full,
 }
 
-/// Arguments shared by `theater spawn` and `theater setup`.
+/// Arguments of `theater spawn`.
 #[derive(Debug, Parser)]
 pub struct SpawnArgs {
     /// Path or URL to the actor manifest file
@@ -58,9 +58,6 @@ pub struct SpawnArgs {
     #[arg(long, value_name = "DIR")]
     pub key_dir: Option<PathBuf>,
 }
-
-/// `theater setup` takes the same arguments as `theater spawn`.
-pub type SetupArgs = SpawnArgs;
 
 /// Format a chain event with actor ID prefix using ChainEvent's Display impl (short)
 fn format_event_short(event: &ChainEvent, actor_id: &TheaterId) -> String {
@@ -102,22 +99,6 @@ fn format_event_json(event: &ChainEvent, actor_id: &TheaterId) -> String {
         "data": format!("{} bytes (pack-encoded)", event.data.len())
     });
     serde_json::to_string(&json).unwrap_or_else(|_| "{}".to_string())
-}
-
-/// `theater spawn manifest.toml` — load the actor, set up its task loops,
-/// AND call its `theater:simple/actor.init` export before returning control
-/// to the caller. The runtime auto-inits (PR A in ticket #27); the CLI
-/// doesn't fire init itself.
-pub async fn execute_spawn(args: &SpawnArgs, ctx: &CommandContext) -> Result<(), CliError> {
-    run(args, ctx, /* call_init = */ true).await
-}
-
-/// `theater setup manifest.toml` — load the actor and set up its task loops,
-/// but do NOT call `actor.init`. Used by replay (the replay handler walks
-/// the recorded chain and fires init from there) and by callers that want
-/// to drive init themselves with custom typed params.
-pub async fn execute_setup(args: &SetupArgs, ctx: &CommandContext) -> Result<(), CliError> {
-    run(args, ctx, /* call_init = */ false).await
 }
 
 /// `--key-dir`, checked: not itself a symlink, and once resolved a real
@@ -166,9 +147,12 @@ fn redacted_reference(reference: &str) -> String {
     }
 }
 
-/// Shared body for `spawn` and `setup`. Differs only in which
-/// `TheaterCommand` variant it dispatches.
-async fn run(args: &SpawnArgs, ctx: &CommandContext, call_init: bool) -> Result<(), CliError> {
+/// `theater spawn manifest.toml` — load the actor, set up its task loops,
+/// AND call its `theater:simple/actor.init` export before returning control
+/// to the caller. The runtime auto-inits (PR A in ticket #27); the CLI
+/// doesn't fire init itself. An actor whose manifest has a replay handler gets
+/// no init but the recorded one.
+pub async fn execute_spawn(args: &SpawnArgs, ctx: &CommandContext) -> Result<(), CliError> {
     // An `inline:<content>` reference carries the manifest body itself, which may
     // hold secrets in `initial_state`; never log/echo it raw. File/URL/store refs
     // are safe to show.
@@ -310,8 +294,7 @@ async fn run(args: &SpawnArgs, ctx: &CommandContext, call_init: bool) -> Result<
     // Spawn the actor
     let (response_tx, response_rx) = tokio::sync::oneshot::channel();
 
-    // The runtime stores `init_state` as the actor's initial state and
-    // (for SpawnActor) prepends it to the auto-fired actor.init call.
+    // The runtime calls actor.init with `init_state`.
     // For the CLI, the only place a caller can supply that state is the
     // manifest's `initial_state` field — fall back to it here when set,
     // otherwise use the conventional none sentinel.
@@ -323,36 +306,23 @@ async fn run(args: &SpawnArgs, ctx: &CommandContext, call_init: bool) -> Result<
         None => default_init_state(),
     };
 
-    // SpawnActor: setup + auto-init (the runtime calls actor.init before
-    // responding). SetupActor: setup only — caller drives init separately
-    // (or a handler like ReplayHandler does it from the chain).
-    let cmd = if call_init {
-        TheaterCommand::SpawnActor {
-            wasm_bytes,
-            name: Some(manifest.name.clone()),
-            manifest: Some(manifest),
-            init_state,
-            response_tx,
-            subscription_tx: None, // Using global subscription instead
-            parent_id: None,
-        }
-    } else {
-        TheaterCommand::SetupActor {
-            wasm_bytes,
-            name: Some(manifest.name.clone()),
-            manifest: Some(manifest),
-            init_state,
-            response_tx,
-            subscription_tx: None, // Using global subscription instead
-            parent_id: None,
-        }
+    let cmd = TheaterCommand::SpawnActor {
+        actor_id: None,
+        wasm_bytes,
+        name: Some(manifest.name.clone()),
+        manifest: Some(manifest),
+        init_state,
+        wait: true,
+        response_tx,
+        subscription_tx: None, // Using global subscription instead
+        parent_id: None,
     };
 
     theater_tx
         .send(cmd)
         .map_err(|e| CliError::server_error(format!("Failed to send spawn command: {}", e)))?;
 
-    // Wait for the actor to start (and, for SpawnActor, for init to complete).
+    // Wait for the actor to start, and for its init to complete.
     let actor_id = match response_rx.await {
         Ok(Ok(id)) => {
             debug!("Actor started: {}", id);

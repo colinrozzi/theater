@@ -96,6 +96,8 @@ async fn spawn(
     let (tx, rx) = oneshot::channel();
     theater_tx
         .send(TheaterCommand::SpawnActor {
+            actor_id: None,
+            wait: true,
             wasm_bytes: wasm(),
             name: Some(manifest.name.clone()),
             manifest: Some(manifest),

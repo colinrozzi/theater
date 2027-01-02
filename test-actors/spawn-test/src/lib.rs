@@ -1,5 +1,5 @@
-//! Spawns itself with `runtime.spawn-with`, and keeps what it then hears of the
-//! child, for `spawn_with_test`. Its init does what its initial state says, so
+//! Spawns itself with `runtime.spawn`, and keeps what it then hears of the
+//! child, for `spawn_test`. Its init does what its initial state says, so
 //! the one wasm is both the spawner and every kind of child.
 
 #![no_std]
@@ -31,9 +31,6 @@ pack_types! {
         missing-interface(string),
         missing-metadata(string),
         init-failed(string),
-        child-panicked(string),
-        child-stopped(string),
-        timeout(string),
         internal(string),
     }
 
@@ -54,7 +51,7 @@ pack_types! {
             connect: func(address: string) -> result<string, string>,
         }
         theater:simple/runtime {
-            spawn-with: func(manifest: string, init-state: option<value>, wasm-bytes: option<list<u8>>, options: spawn-options) -> result<string, runtime-error>,
+            spawn: func(manifest: string, init-state: option<value>, wasm-bytes: option<list<u8>>, options: spawn-options) -> result<string, runtime-error>,
             kill-actor: func(id: string) -> result<_, runtime-error>,
         }
         theater:simple/rpc {
@@ -63,16 +60,17 @@ pack_types! {
     }
     exports {
         theater:simple/actor.init: func(config: value) -> result<_, string>,
+        theater:simple/actor.get-state: func() -> value,
         theater:simple/lifecycle-handlers.handle-actor-event: func(subject: string, event-type: string, data: list<u8>) -> result<_, string>,
         // Spawns a child with `mode` as its initial state, and answers its id.
         // `watch`: "none", "everything" or "end".
-        theater:simple/spawn-with-test.spawn: func(manifest: string, mode: string, wasm: option<list<u8>>, watch: string, wait: bool) -> result<string, string>,
-        theater:simple/spawn-with-test.kill: func(id: string) -> result<string, string>,
+        theater:simple/spawn-test.spawn: func(manifest: string, mode: string, wasm: option<list<u8>>, watch: string, wait: bool) -> result<string, string>,
+        theater:simple/spawn-test.kill: func(id: string) -> result<string, string>,
         // Spawns a child without waiting for it, and calls it at once.
-        theater:simple/spawn-with-test.spawn-and-call: func(manifest: string, wasm: option<list<u8>>) -> result<string, string>,
+        theater:simple/spawn-test.spawn-and-call: func(manifest: string, wasm: option<list<u8>>) -> result<string, string>,
         // How many events it has been handed, and the nth one's data.
-        theater:simple/spawn-with-test.count: func() -> result<u32, string>,
-        theater:simple/spawn-with-test.event: func(n: u32) -> result<list<u8>, string>,
+        theater:simple/spawn-test.count: func() -> result<u32, string>,
+        theater:simple/spawn-test.event: func(n: u32) -> result<list<u8>, string>,
     }
 }
 
@@ -82,8 +80,8 @@ fn log(msg: String);
 #[import(module = "theater:simple/tcp", name = "connect")]
 fn connect(address: String) -> Result<String, String>;
 
-#[import(module = "theater:simple/runtime", name = "spawn-with")]
-fn spawn_with(manifest: String, init_state: Value, wasm: Value, options: Value) -> Value;
+#[import(module = "theater:simple/runtime", name = "spawn")]
+fn spawn_raw(manifest: String, init_state: Value, wasm: Value, options: Value) -> Value;
 
 #[import(module = "theater:simple/runtime", name = "kill-actor")]
 fn kill_actor(id: String) -> Value;
@@ -146,13 +144,19 @@ fn init(config: Value) -> Value {
     done(Ok(()))
 }
 
+/// Traps if init hasn't run, as `count` does and a `#[derive(State)]` one would.
+#[export(name = "theater:simple/actor.get-state")]
+fn get_state() -> Value {
+    Value::U32(EVENTS.with_mut(|events| events.len() as u32))
+}
+
 #[export(name = "theater:simple/lifecycle-handlers.handle-actor-event")]
 fn handle_actor_event(_subject: String, _event_type: String, data: Vec<u8>) -> Value {
     EVENTS.with_mut(|events| events.push(data));
     done(Ok(()))
 }
 
-#[export(name = "theater:simple/spawn-with-test.spawn")]
+#[export(name = "theater:simple/spawn-test.spawn")]
 fn spawn(manifest: String, mode: String, wasm: Value, watch: String, wait: bool) -> Value {
     child(manifest, mode, wasm, watch, wait)
 }
@@ -163,7 +167,7 @@ fn child(manifest: String, mode: String, wasm: Value, watch: String, wait: bool)
         "end" => Some(filters::terminations()),
         _ => None,
     };
-    host_answer(spawn_with(
+    host_answer(spawn_raw(
         manifest,
         Value::Option {
             inner_type: ValueType::String,
@@ -186,7 +190,7 @@ fn child(manifest: String, mode: String, wasm: Value, watch: String, wait: bool)
     ))
 }
 
-#[export(name = "theater:simple/spawn-with-test.spawn-and-call")]
+#[export(name = "theater:simple/spawn-test.spawn-and-call")]
 fn spawn_and_call(manifest: String, wasm: Value) -> Value {
     let spawned = child(manifest, String::new(), wasm, String::from("none"), false);
     let id = match &spawned {
@@ -198,7 +202,7 @@ fn spawn_and_call(manifest: String, wasm: Value) -> Value {
     };
     host_answer(rpc_call(
         id,
-        String::from("theater:simple/spawn-with-test.count"),
+        String::from("theater:simple/spawn-test.count"),
         Value::Tuple(vec![]),
         Value::Option {
             inner_type: ValueType::String,
@@ -207,18 +211,18 @@ fn spawn_and_call(manifest: String, wasm: Value) -> Value {
     ))
 }
 
-#[export(name = "theater:simple/spawn-with-test.kill")]
+#[export(name = "theater:simple/spawn-test.kill")]
 fn kill(id: String) -> Value {
     host_answer(kill_actor(id))
 }
 
-#[export(name = "theater:simple/spawn-with-test.count")]
+#[export(name = "theater:simple/spawn-test.count")]
 fn count() -> Value {
     let n = EVENTS.with_mut(|events| events.len() as u32);
     answer(ValueType::U32, Ok(Value::U32(n)))
 }
 
-#[export(name = "theater:simple/spawn-with-test.event")]
+#[export(name = "theater:simple/spawn-test.event")]
 fn event(n: u32) -> Value {
     let data = EVENTS.with_mut(|events| events.get(n as usize).cloned());
     answer(

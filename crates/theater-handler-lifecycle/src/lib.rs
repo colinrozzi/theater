@@ -42,7 +42,7 @@ use tracing::{error, info};
 use theater::actor::handle::ActorHandle;
 use theater::chain::ChainEvent;
 use theater::events::decode_chain_event_payload;
-use theater::handler::{Handler, HandlerContext, SharedActorInstance};
+use theater::handler::{Handler, HandlerContext, MonitorUnborn, SharedActorInstance};
 use theater::id::TheaterId;
 use theater::messages::{SubscribeReply, TheaterCommand};
 use theater::shutdown::ShutdownReceiver;
@@ -342,31 +342,13 @@ impl Handler for LifecycleHandler {
             self.subs.clone(),
             self.self_id.clone(),
         );
-        // For the actor's other handlers, such as runtime's `spawn-with`.
-        ctx.monitor.set({
-            let (theater_tx, event_tx, subs, self_id) = monitor.clone();
-            Box::new(move |subject, filter| {
-                let (theater_tx, event_tx, subs, self_id) = (
-                    theater_tx.clone(),
-                    event_tx.clone(),
-                    subs.clone(),
-                    self_id.clone(),
-                );
-                Box::pin(async move {
-                    subscribe(
-                        id,
-                        subject,
-                        &theater_tx,
-                        event_tx,
-                        &subs,
-                        &self_id,
-                        vec![filter],
-                        Target::DeliverToWasm,
-                    )
-                    .await
-                })
-            })
-        });
+        // For the actor's other handlers, such as runtime's `spawn`.
+        ctx.monitor.set(Arc::new(Unborn {
+            id,
+            event_tx: self.event_tx.clone(),
+            subs: self.subs.clone(),
+            self_id: self.self_id.clone(),
+        }));
         let unlink = (
             self.theater_tx.clone(),
             self.event_tx.clone(),
@@ -645,6 +627,35 @@ async fn subscribe(
         }
     }
     Ok(())
+}
+
+/// This actor's way to watch one that is yet to be spawned. Its local entry is
+/// like any other: the subject's terminal event removes it.
+struct Unborn {
+    id: TheaterId,
+    event_tx: mpsc::Sender<(TheaterId, ChainEvent)>,
+    subs: Subs,
+    self_id: Arc<Mutex<Option<TheaterId>>>,
+}
+
+impl MonitorUnborn for Unborn {
+    fn enter(&self, subject: TheaterId, filter: Pattern) -> mpsc::Sender<(TheaterId, ChainEvent)> {
+        *self.self_id.lock().unwrap() = Some(self.id);
+        self.subs
+            .lock()
+            .unwrap()
+            .entry(subject)
+            .or_default()
+            .push(LocalSub {
+                filter: vec![filter],
+                target: Target::DeliverToWasm,
+            });
+        self.event_tx.clone()
+    }
+
+    fn withdraw(&self, subject: TheaterId) {
+        self.subs.lock().unwrap().remove(&subject);
+    }
 }
 
 /// Drop the caller's subscriptions of `target` on `subject`, unsubscribing from

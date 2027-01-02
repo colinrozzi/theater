@@ -25,6 +25,8 @@ use crate::actor::ActorRuntimeError;
 ///     // Create a command to spawn a new actor
 ///     let (tx, rx) = oneshot::channel();
 ///     let spawn_cmd = TheaterCommand::SpawnActor {
+///         actor_id: None, // the runtime makes one
+///         wait: true,     // answer once init is done
 ///         name: Some("my-actor".to_string()),
 ///         manifest: None,
 ///         init_state: theater::pack_bridge::Value::Tuple(vec![]),
@@ -79,7 +81,7 @@ use crate::pack_bridge::{InterfaceHash, MetadataWithHashes, Value, ValueType};
 /// the historical default the runtime has always given actors that don't
 /// declare otherwise.
 ///
-/// Callers building a `SpawnActor`/`SetupActor` command should call this
+/// Callers building a `SpawnActor` command should call this
 /// for the "no state" case rather than reconstructing the Value inline.
 pub fn default_init_state() -> Value {
     Value::Option {
@@ -150,63 +152,47 @@ pub struct ActorGrants {
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 pub enum TheaterCommand {
-    /// # Spawn a new actor (setup + init)
+    /// # Spawn a new actor
     ///
-    /// Creates a new actor from WASM bytes, sets up its task loops, then
-    /// calls its `theater:simple/actor.init` export before responding. The
-    /// caller gets the actor id only after init has completed successfully.
+    /// The one way to start an actor. In one turn of its command loop the
+    /// runtime sets the actor up, puts the call of its `theater:simple/actor.init`
+    /// on its queue, and only then registers it and tells spawn subscribers: so
+    /// init comes before any other call, whoever makes it.
+    ///
+    /// An actor whose manifest has a `replay` handler gets no init from the
+    /// runtime: the handler replays the recorded one.
     ///
     /// ## Parameters
     ///
+    /// * `actor_id` - The actor's id, for a caller that must know it beforehand
+    ///   (to watch it, say). `None`: the runtime makes one. One that an actor
+    ///   already has is refused (`SpawnError::IdTaken`) before anything is made.
     /// * `wasm_bytes` - The WASM module bytes to instantiate
     /// * `name` - Optional actor name for debugging/logging
     /// * `manifest` - Optional manifest for handler configs, replay settings, etc.
-    /// * `init_state` - Initial state passed to the actor's init. Takes
-    ///   priority over `manifest.initial_state`. Defaults to
-    ///   `Value::Option<list<u8>>::None` if neither is provided.
+    /// * `init_state` - What the actor's init is called with. The caller
+    ///   resolves the manifest's `initial_state`; see [`default_init_state`].
+    /// * `wait` - When to answer: `true`, once init is done, its error being the
+    ///   answer's (there is no time limit); `false`, once init is queued. How init
+    ///   went is then on the actor's chain, as a failed init ends the actor.
     /// * `response_tx` - Channel to receive the result (actor ID or error)
     /// * `subscription_tx` - Optional channel subscribed to the actor's chain
-    ///   BEFORE init, so no event is missed. Callers that want the actor's
-    ///   outcome watch here for its terminal lifecycle event (cause + final
-    ///   state) — the runtime notifies no one directly.
-    ///
-    /// Use [`Self::SetupActor`] for the "setup only, do not call init" variant
-    /// (the replay path uses this — the replay handler walks the chain and
-    /// fires init from the recorded events).
+    ///   BEFORE init, so no event is missed: the first is init's call. Callers
+    ///   that want the actor's outcome watch here for its terminal lifecycle
+    ///   event (cause + final state) — the runtime notifies no one directly.
     SpawnActor {
+        actor_id: Option<TheaterId>,
         wasm_bytes: Vec<u8>,
         name: Option<String>,
         manifest: Option<ManifestConfig>,
         init_state: Value,
+        wait: bool,
         response_tx: oneshot::Sender<std::result::Result<TheaterId, crate::errors::SpawnError>>,
         subscription_tx: Option<Sender<(TheaterId, ChainEvent)>>,
         /// Id of the actor that spawned this one, forwarded to the runtime-wide
         /// spawn feed as birth telemetry. `None` for top-level actors. The
         /// runtime retains no lineage of its own (supervision lives in the
         /// supervisor handler).
-        parent_id: Option<TheaterId>,
-    },
-
-    /// # Setup a new actor (setup only, no init)
-    ///
-    /// Same as [`Self::SpawnActor`] but does NOT call the actor's `init`
-    /// export — task loops are up, handlers attach, the actor can receive
-    /// RPCs, but its startup logic hasn't fired. The caller (or a handler
-    /// like `ReplayHandler`) is responsible for triggering init when ready.
-    ///
-    /// ## Parameters
-    ///
-    /// Identical to `SpawnActor`, but `init_state` is not used: the runtime
-    /// doesn't keep it. Whoever calls `actor.init` passes the state then
-    /// ([`ActorHandle::init`]).
-    SetupActor {
-        wasm_bytes: Vec<u8>,
-        name: Option<String>,
-        manifest: Option<ManifestConfig>,
-        init_state: Value,
-        response_tx: oneshot::Sender<std::result::Result<TheaterId, crate::errors::SpawnError>>,
-        subscription_tx: Option<Sender<(TheaterId, ChainEvent)>>,
-        /// See [`Self::SpawnActor::parent_id`] — birth telemetry only.
         parent_id: Option<TheaterId>,
     },
 
@@ -476,9 +462,6 @@ impl TheaterCommand {
         match self {
             TheaterCommand::SpawnActor { name, .. } => {
                 format!("SpawnActor: {}", name.as_deref().unwrap_or("<unnamed>"))
-            }
-            TheaterCommand::SetupActor { name, .. } => {
-                format!("SetupActor: {}", name.as_deref().unwrap_or("<unnamed>"))
             }
             TheaterCommand::StopActor { actor_id, .. } => {
                 format!("StopActor: {:?}", actor_id)

@@ -6,9 +6,17 @@ use thiserror::Error;
 /// Why an actor failed to spawn. Carries the structured cause from the phase
 /// that failed so callers (the supervisor handler) can react to the specific
 /// reason instead of substring-matching a flattened string. Sent back over
-/// `SpawnActor`/`SetupActor`'s `response_tx`.
+/// `SpawnActor`'s `response_tx`.
 #[derive(Debug, Error)]
 pub enum SpawnError {
+    /// The caller chose the id, and an actor already has it. Nothing was made.
+    #[error("an actor already has the id {0}")]
+    IdTaken(TheaterId),
+
+    /// The initial state can't be encoded for the actor. Nothing was made.
+    #[error("the initial state can't be encoded: {0}")]
+    InitState(ActorError),
+
     /// Building the actor's handler registry from its manifest failed.
     #[error("failed to build handler registry: {0}")]
     HandlerRegistry(String),
@@ -23,9 +31,14 @@ pub enum SpawnError {
     #[error("actor setup task ended without reporting a result")]
     SetupChannelClosed,
 
+    /// The actor ended itself while it was set up, so its `init` couldn't be
+    /// queued. Nobody was told of it, and it's gone.
+    #[error("the actor ended before its init: {0}")]
+    NotStarted(ActorError),
+
     /// The actor's `init` export returned an error or trapped.
     #[error("actor.init failed: {0}")]
-    Init(#[from] ActorError),
+    Init(ActorError),
 }
 
 /// # Theater Runtime Error
