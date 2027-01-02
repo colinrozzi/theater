@@ -81,7 +81,8 @@ interface runtime {
         //   - `some(v)` -> use exactly v (even `some(none)` is an explicit
         //                  override that suppresses the manifest fallback).
         //   An actor whose manifest has a replay handler gets no init from here:
-        //   the recorded one is replayed.
+        //   the recorded one is replayed. One that exports no init is started
+        //   without.
         // wasm-bytes: optional; if absent, loaded from manifest.package.
         // Mutate, or children.
         spawn: func(manifest: string, init-state: option<value>, wasm-bytes: option<list<u8>>, options: spawn-options) -> result<string, runtime-error>

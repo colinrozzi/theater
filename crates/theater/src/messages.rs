@@ -160,7 +160,8 @@ pub enum TheaterCommand {
     /// init comes before any other call, whoever makes it.
     ///
     /// An actor whose manifest has a `replay` handler gets no init from the
-    /// runtime: the handler replays the recorded one.
+    /// runtime: the handler replays the recorded one. One that exports no init has
+    /// nothing to do at its start, and is started.
     ///
     /// ## Parameters
     ///

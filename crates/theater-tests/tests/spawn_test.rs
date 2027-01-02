@@ -45,13 +45,19 @@ const INIT: &str = "theater:simple/actor.init";
 const CHILD: &str = "name = \"child\"\nversion = \"0.1.0\"\npackage = \"child\"\n";
 
 fn wasm() -> Vec<u8> {
-    let path = concat!(
+    wasm_of("spawn-test")
+}
+
+/// The wasm of one of `test-actors/`.
+fn wasm_of(actor: &str) -> Vec<u8> {
+    let path = format!(
+        "{}/../../test-actors/{actor}/target/wasm32-unknown-unknown/release/{}_actor.wasm",
         env!("CARGO_MANIFEST_DIR"),
-        "/../../test-actors/spawn-test/target/wasm32-unknown-unknown/release/spawn_test_actor.wasm"
+        actor.replace('-', "_")
     );
-    std::fs::read(path).unwrap_or_else(|e| {
+    std::fs::read(&path).unwrap_or_else(|e| {
         panic!(
-            "read {path}: {e}. Build it: cd test-actors/spawn-test && \
+            "read {path}: {e}. Build it: cd test-actors/{actor} && \
              cargo build --release --target wasm32-unknown-unknown"
         )
     })
@@ -671,11 +677,7 @@ async fn a_failed_start_leaves_nothing() {
         elem_type: ValueType::U8,
         items: vec![Value::String("no byte".into())],
     };
-    let old_spawn = std::fs::read(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../test-actors/old-spawn-test/target/wasm32-unknown-unknown/release/old_spawn_test_actor.wasm"
-    ))
-    .expect("build test-actors/old-spawn-test");
+    let old_spawn = wasm_of("old-spawn-test");
 
     let tx = runtime_and(|handlers| handlers.register(EndsItInSetup(false)));
     // it keeps the runtime up
@@ -766,4 +768,20 @@ async fn a_state_that_waits_for_init_doesnt_hold_the_runtime() {
         .expect("the runtime is held")
         .unwrap();
     assert!(timeout(SOON, state).await.unwrap().unwrap().is_err());
+}
+
+/// A package with no init has nothing to do at its start: it's started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_actor_without_an_init_starts() {
+    let tx = runtime();
+    for wait in [true, false] {
+        let id = TheaterId::generate();
+        let no_init = wasm_of("no-init-test");
+        let (answer, mut events) = start(&tx, Some(id), no_init, vec![], mode(""), wait);
+        let started = answer.await.unwrap();
+        assert!(started.is_ok(), "wait {wait}: {started:?}");
+        // opaque, and running
+        assert_eq!(state_of(&tx, id).await, Ok(Value::Tuple(vec![])));
+        assert!(events.try_recv().is_err(), "nothing was called");
+    }
 }

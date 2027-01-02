@@ -1020,6 +1020,17 @@ impl ActorRuntime {
                     }
                 };
                 let id = actor_instance.id();
+                // An actor may have no init, as a package run on its own: then
+                // there's nothing to do for it to be started.
+                if name == INIT_EXPORT
+                    && !actor_instance
+                        .has_export("theater:simple/actor", "init")
+                        .await
+                        .unwrap_or(true)
+                {
+                    let _ = response_tx.send(Ok(vec![]));
+                    return;
+                }
                 match Self::execute_call_pack(actor_instance, &name, params, theater_tx).await {
                     Ok(result) => {
                         if let Err(e) = response_tx.send(Ok(result)) {
