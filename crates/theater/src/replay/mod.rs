@@ -24,6 +24,7 @@
 
 mod handler;
 
+pub(crate) use handler::recorded_init;
 pub use handler::{ReplayHandler, ReplayState};
 
 use crate::pack_bridge::GraphValue;

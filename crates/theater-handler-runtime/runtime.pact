@@ -39,6 +39,9 @@ interface runtime {
         // so that one that waits, on the network say, doesn't hold the caller.
         // How init went is then on the actor's chain: its result, or its error
         // and then the terminal event, as a failed init ends the actor.
+        // With `monitor` and `wait: true`, a failed init gives the caller those
+        // events too, and they are of a child the answer doesn't name:
+        // `init-failed` has no id. To tell several apart, don't wait.
         wait: bool,
     }
 
@@ -80,9 +83,8 @@ interface runtime {
         //   - `none`   -> use the actor's `manifest.initial_state`.
         //   - `some(v)` -> use exactly v (even `some(none)` is an explicit
         //                  override that suppresses the manifest fallback).
-        //   An actor whose manifest has a replay handler gets no init from here:
-        //   the recorded one is replayed. One that exports no init is started
-        //   without.
+        //   An actor whose manifest has a replay handler gets the recorded init
+        //   instead. One that exports no init is started without.
         // wasm-bytes: optional; if absent, loaded from manifest.package.
         // Mutate, or children.
         spawn: func(manifest: string, init-state: option<value>, wasm-bytes: option<list<u8>>, options: spawn-options) -> result<string, runtime-error>

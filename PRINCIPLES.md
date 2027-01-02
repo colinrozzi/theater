@@ -110,14 +110,16 @@ importance".
 
 **So:** something new about starting is an option of `spawn`, not a function beside it. That
 changes its signature, so an actor built on the old one is refused at setup, and is rebuilt.
-Nobody can ask for an actor without init; only a manifest with a replay handler leaves it out,
-as the recorded init is replayed. What runs an actor's code goes through its queue, `get-state`
-too. `spawn` doesn't wait for a child's end: whoever wants to know of it monitors the child.
+Nobody can ask for an actor without init. Where a manifest has a replay handler, the recorded
+init is the one the runtime queues, in the same place. What runs an actor's code goes through
+its queue, `get-state` too. `spawn` doesn't wait for a child's end: whoever wants to know of it
+monitors the child.
 
 *One function, and the rebuilds: Colin, 2027-01-01, in the words above. Not waiting for the
-end: Colin, same day: "yes, lets drop the wait fo rthe end!" The order of the steps, and that
-a replay manifest alone leaves init out, come from the plan and its review, which Colin
-approved (ticket t-dec8ec).*
+end: Colin, same day: "yes, lets drop the wait fo rthe end!" The order of the steps comes
+from the plan and its review, which Colin approved (ticket t-dec8ec). The plan left a replayed
+init to its handler; that the runtime queues it too was decided in building, same ticket, as
+a call could come before it.*
 
 ## A file in the store is whole or not there
 

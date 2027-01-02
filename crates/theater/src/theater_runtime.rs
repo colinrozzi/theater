@@ -940,7 +940,23 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
         };
         handler_registry.set_parent_id(parent_id);
         let handler_names = handler_registry.names();
-        let replays = handler_registry.is_replay_mode();
+        // What its init is called with: where it replays a chain, what the
+        // recorded one was. A chain that doesn't begin with init has none.
+        let init_state = match handler_registry.replay_chain() {
+            None => Some(Ok(init_state)),
+            Some(recorded) => crate::replay::recorded_init(recorded)
+                .map(|state| crate::pack_bridge::encode_value(&state)),
+        };
+        let init_state = match init_state.transpose() {
+            Ok(state) => state,
+            Err(e) => {
+                error!("Failed to encode the recorded init of {}: {}", actor_id, e);
+                self.chains.remove(&actor_id);
+                let _ =
+                    response_tx.send(Err(SpawnError::InitState(ActorError::SerializationError)));
+                return;
+            }
+        };
 
         // Start the actor in a detached task. The pack runtime (and the
         // wasmtime Engine inside it) is shared across every spawn —
@@ -1001,9 +1017,7 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
         };
 
         // Init is first in the queue, as nobody has the actor's handle yet.
-        let init = if replays {
-            None
-        } else {
+        let init = if let Some(init_state) = init_state {
             let handle = crate::actor::handle::ActorHandle::new(
                 operation_tx.clone(),
                 info_tx.clone(),
@@ -1024,6 +1038,8 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
                     return;
                 }
             }
+        } else {
+            None
         };
 
         let process = ActorProcess {

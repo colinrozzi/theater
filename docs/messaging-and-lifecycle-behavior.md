@@ -215,8 +215,9 @@ chain before the child can run, and its first event is init's call. With
 `wait: false`, `spawn` answers as soon as init is queued, so an init that waits
 doesn't hold the spawner, and `kill-actor` ends it. A failed init is then on the
 chain, its error and after it the terminal event. With `wait: true` it answers
-once init is done, however long that takes. The watch is made by the caller's own
-lifecycle handler, which the runtime handler reaches through
+once init is done, however long that takes; the answer of a failed init has no id,
+though a watch given gets that child's events all the same. The watch is made by
+the caller's own lifecycle handler, which the runtime handler reaches through
 `HandlerContext::monitor`; an actor denied that handler is refused the watch.
 (Tickets t-ffb054d601ce and t-dec8ec; tests in
 `theater-tests/tests/spawn_test.rs`.)
@@ -226,10 +227,11 @@ of the runtime's command loop (`TheaterRuntime::spawn_actor`): set the actor up,
 queue its init, register it, tell spawn subscribers, answer. Only the loop hands
 out a handle to an actor, and only to a registered one. `get-actor-state` runs the
 guest's `get-state`, so it waits its turn in the same queue; the loop doesn't wait
-for the answer. An actor whose manifest has a replay handler gets no init from the
-runtime, as the handler replays the recorded one. An actor that exports no init has
-nothing to do at its start, and is started: its chain has init's call and result all
-the same.
+for the answer. An actor whose manifest has a replay handler is given the recorded
+init in the same place, whatever initial state the spawn has, and the handler
+replays the calls after it; with a chain that doesn't begin with init there is
+none. An actor that exports no init has nothing to do at its start, and is
+started: its chain has init's call and result all the same.
 
 **A child outlives its spawner.** Nothing ends the children of an actor that ends,
 also if it's killed during the call of `spawn`: the runtime finishes that start,
