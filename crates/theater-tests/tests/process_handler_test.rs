@@ -83,7 +83,9 @@ async fn spawn_actor(
     });
     let (setup_tx, setup_rx) = oneshot::channel();
     theater_tx
-        .send(TheaterCommand::SetupActor {
+        .send(TheaterCommand::SpawnActor {
+            actor_id: None,
+            wait: true,
             wasm_bytes,
             name: Some("process-test".to_string()),
             manifest: Some(manifest()),
@@ -92,7 +94,7 @@ async fn spawn_actor(
             subscription_tx: None,
             parent_id: None,
         })
-        .expect("send SetupActor");
+        .expect("send SpawnActor");
     let actor_id = timeout(Duration::from_secs(10), setup_rx)
         .await
         .expect("setup timeout")
@@ -111,13 +113,6 @@ async fn spawn_actor(
         .expect("handle timeout")
         .expect("handle channel")
         .expect("handle present");
-    handle
-        .call_function(
-            "theater:simple/actor.init".to_string(),
-            Value::Tuple(vec![]),
-        )
-        .await
-        .expect("init call");
     (actor_id, handle)
 }
 

@@ -27,6 +27,24 @@ interface runtime {
     // on the wire.
     type actor-id = string;
 
+    // How to spawn.
+    record spawn-options {
+        // `some(filter)`: the caller monitors the new actor from its first
+        // event, the call of its init, as `lifecycle.monitor-filtered` with
+        // that filter would (a serialized packr_abi::Pattern). Needs the
+        // caller's own lifecycle handler, and is ended by `unmonitor`.
+        monitor: option<value>,
+        // true: answer once init is done, however long it takes; a failed init
+        // is `init-failed`. false: answer with the id as soon as init is queued,
+        // so that one that waits, on the network say, doesn't hold the caller.
+        // How init went is then on the actor's chain: its result, or its error
+        // and then the terminal event, as a failed init ends the actor.
+        // With `monitor` and `wait: true`, a failed init gives the caller those
+        // events too, and they are of a child the answer doesn't name:
+        // `init-failed` has no id. To tell several apart, don't wait.
+        wait: bool,
+    }
+
     // How any op on this interface can fail. Structured so callers can react
     // (escalate vs give up vs retry) instead of substring-matching. `internal`
     // is the LAST-resort catch-all — an opaque runtime op error we can't yet
@@ -36,7 +54,7 @@ interface runtime {
         runtime-unavailable,        // the runtime is shutting down / not accepting commands
         actor-not-found(string),    // id is not a live actor
         invalid-argument(string),   // bad id / manifest / etc.
-        spawn-failed(spawn-failure),// a spawn/spawn-and-wait failed; see spawn-failure for why
+        spawn-failed(spawn-failure),// a spawn failed; see spawn-failure for why
         internal(string),           // genuinely host-internal failure (runtime bug/invariant)
     }
 
@@ -52,28 +70,24 @@ interface runtime {
         missing-interface(string),  // no handler provides a required interface (grant?)
         missing-metadata(string),   // actor has no __pack_types — not a valid Pack actor
         init-failed(string),        // the actor's own init export errored or trapped
-        child-panicked(string),     // (spawn-and-wait) the child panicked while waited on
-        child-stopped(string),      // (spawn-and-wait) the child was stopped externally
-        timeout(string),            // (spawn-and-wait) the child didn't finish in time
         internal(string),           // spawn-time host-internal failure (detail preserved)
     }
 
     exports {
-        // Spawn an actor (setup + init). The runtime sets it up and immediately
-        // calls its `theater:simple/actor.init` export; the returned id is only
-        // valid once init completes. The new actor is a child of the caller.
+        // Spawn an actor: set it up, and call its `theater:simple/actor.init`
+        // export before anyone else can call it. The new actor is a child of the
+        // caller, and outlives it: a caller that ends, even in this call, doesn't
+        // end what it spawned. To be told how the actor ends, monitor it.
         //
         // init-state:
         //   - `none`   -> use the actor's `manifest.initial_state`.
         //   - `some(v)` -> use exactly v (even `some(none)` is an explicit
         //                  override that suppresses the manifest fallback).
+        //   An actor whose manifest has a replay handler gets the recorded init
+        //   instead. One that exports no init is started without.
         // wasm-bytes: optional; if absent, loaded from manifest.package.
-        // Mutate.
-        spawn: func(manifest: string, init-state: option<value>, wasm-bytes: option<list<u8>>) -> result<string, runtime-error>
-
-        // Spawn (setup + init) and block until the actor's init completes.
-        // Same `init-state` semantics as `spawn`. timeout-ms: optional. Mutate.
-        spawn-and-wait: func(manifest: string, init-state: option<value>, wasm-bytes: option<list<u8>>, timeout-ms: option<u64>) -> result<option<list<u8>>, runtime-error>
+        // Mutate, or children.
+        spawn: func(manifest: string, init-state: option<value>, wasm-bytes: option<list<u8>>, options: spawn-options) -> result<string, runtime-error>
 
         // Every actor in the runtime, as (id, name, parent-id). Inspect.
         list-actors: func() -> result<list<actor-info>, runtime-error>

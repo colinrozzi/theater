@@ -34,6 +34,11 @@ packr_guest::setup_guest!();
 // host's interface subset hash matches — get this wrong and the actor compiles
 // but fails to instantiate.
 pack_types! {
+    record spawn-options {
+        monitor: option<value>,
+        wait: bool,
+    }
+
     record actor-info {
         id: string,
         name: string,
@@ -49,9 +54,6 @@ pack_types! {
         missing-interface(string),
         missing-metadata(string),
         init-failed(string),
-        child-panicked(string),
-        child-stopped(string),
-        timeout(string),
         internal(string),
     }
 
@@ -69,7 +71,7 @@ pack_types! {
             log: func(msg: string),
         }
         theater:simple/runtime {
-            spawn: func(manifest: string, init-state: option<value>, wasm-bytes: option<list<u8>>) -> result<string, runtime-error>,
+            spawn: func(manifest: string, init-state: option<value>, wasm-bytes: option<list<u8>>, options: spawn-options) -> result<string, runtime-error>,
             list-actors: func() -> result<list<actor-info>, runtime-error>,
             stop-actor: func(id: string) -> result<_, runtime-error>,
         }
@@ -100,6 +102,7 @@ fn supervisor_spawn_raw(
     manifest_path: String,
     init_state: Option<Value>,
     wasm_bytes: Option<Vec<u8>>,
+    options: Value,
 ) -> Value;
 
 #[import(module = "theater:simple/runtime", name = "list-actors")]
@@ -118,14 +121,25 @@ fn supervisor_error_case(v: Option<Value>) -> String {
 
 /// spawn -> Ok(child-id) | Err(case-name)
 fn supervisor_spawn(manifest_path: String) -> Result<String, String> {
-    match supervisor_spawn_raw(manifest_path, None, None) {
-        Value::Variant { tag: 0, payload, .. } => match payload.into_iter().next() {
-            Some(Value::String(id)) => Ok(id),
+    let options = Value::Record {
+        type_name: String::from("spawn-options"),
+        fields: vec![
+            (
+                String::from("monitor"),
+                Value::Option {
+                    inner_type: ValueType::String,
+                    value: None,
+                },
+            ),
+            (String::from("wait"), Value::Bool(true)),
+        ],
+    };
+    match supervisor_spawn_raw(manifest_path, None, None, options) {
+        Value::Result { value: Ok(id), .. } => match *id {
+            Value::String(id) => Ok(id),
             _ => Err(String::from("unexpected ok payload")),
         },
-        Value::Variant { tag: 1, payload, .. } => {
-            Err(supervisor_error_case(payload.into_iter().next()))
-        }
+        Value::Result { value: Err(e), .. } => Err(supervisor_error_case(Some(*e))),
         _ => Err(String::from("unexpected result format")),
     }
 }

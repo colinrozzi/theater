@@ -116,7 +116,9 @@ async fn setup_actor(
     });
     let (setup_tx, setup_rx) = oneshot::channel();
     theater_tx
-        .send(TheaterCommand::SetupActor {
+        .send(TheaterCommand::SpawnActor {
+            actor_id: None,
+            wait: true,
             wasm_bytes,
             name: Some(name.to_string()),
             manifest: Some(self_only_manifest(name, &path)),
@@ -125,7 +127,7 @@ async fn setup_actor(
             subscription_tx: None,
             parent_id: None,
         })
-        .expect("send SetupActor");
+        .expect("send SpawnActor");
     timeout(OP_TIMEOUT, setup_rx)
         .await
         .expect("setup timed out")
@@ -133,7 +135,7 @@ async fn setup_actor(
         .expect("setup failed")
 }
 
-/// Fetch an actor's handle (used to drive `init` and `boom`).
+/// Fetch an actor's handle (used to drive `boom`).
 async fn get_handle(
     theater_tx: &mpsc::UnboundedSender<TheaterCommand>,
     id: TheaterId,
@@ -169,6 +171,8 @@ async fn spawn_monitor(
     let (tx, rx) = oneshot::channel();
     theater_tx
         .send(TheaterCommand::SpawnActor {
+            actor_id: None,
+            wait: true,
             wasm_bytes,
             name: Some("panic-monitor".to_string()),
             manifest: Some(self_only_manifest("panic-monitor", &path)),
@@ -240,7 +244,7 @@ async fn panic_in_call_yields_panicked_terminal_delivered_to_monitor() {
     let theater_tx = start_runtime();
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    // (a) Spawn panic-child (setup + explicit init) so it comes up healthy.
+    // (a) Spawn panic-child; it comes up healthy.
     let panic_child = setup_actor(
         &theater_tx,
         "panic-child",
@@ -249,13 +253,6 @@ async fn panic_in_call_yields_panicked_terminal_delivered_to_monitor() {
     )
     .await;
     let child_handle = get_handle(&theater_tx, panic_child.clone()).await;
-    child_handle
-        .call_function(
-            "theater:simple/actor.init".to_string(),
-            Value::Tuple(vec![]),
-        )
-        .await
-        .expect("panic-child init");
 
     // (b) Spawn the monitor watching panic-child; its init establishes the watch.
     let monitor = spawn_monitor(&theater_tx, panic_child.clone()).await;

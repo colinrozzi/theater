@@ -58,6 +58,8 @@ async fn actor(config: TcpHandlerConfig) -> Actor {
     let (tx, rx) = oneshot::channel();
     theater_tx
         .send(TheaterCommand::SpawnActor {
+            actor_id: None,
+            wait: true,
             wasm_bytes: wasm(),
             name: Some("connect-async-test".to_string()),
             manifest: Some(ManifestConfig {

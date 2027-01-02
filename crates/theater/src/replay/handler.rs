@@ -4,7 +4,8 @@
 //!
 //! Given an expected chain (from a previous run), the ReplayHandler:
 //! 1. Walks the expected chain and finds all WasmCall events
-//! 2. For each WasmCall, calls the function via the actor handle with recorded params
+//! 2. For each WasmCall, calls the function via the actor handle with recorded params.
+//!    Not for the first if it's init: that the runtime has queued, as any actor's
 //! 3. WASM code runs for real, calling host functions
 //! 4. The ReplayRecordingInterceptor returns recorded outputs for host calls AND records
 //!    them to a new chain
@@ -42,6 +43,27 @@ use crate::events::ChainEventPayload;
 use crate::handler::{Handler, HandlerContext, SharedActorInstance};
 use crate::pack_bridge::{InterfaceImpl, TypeHash};
 use crate::shutdown::ShutdownReceiver;
+
+/// What the actor's init was called with, if its chain begins with that: the
+/// first export called is init. The runtime queues this one, before the actor can
+/// be found, and [`ReplayHandler`] the calls after it.
+pub(crate) fn recorded_init(chain: &[ChainEvent]) -> Option<packr_core::abi::Value> {
+    chain
+        .iter()
+        .find_map(wasm_call)
+        .and_then(|(name, params)| (name == crate::actor::runtime::INIT_EXPORT).then_some(params))
+}
+
+/// The export called and its arguments, if that's what the event is.
+fn wasm_call(event: &ChainEvent) -> Option<(String, packr_core::abi::Value)> {
+    match crate::events::decode_chain_event_payload(&event.data)? {
+        ChainEventPayload::Wasm(WasmEventData::WasmCall {
+            function_name,
+            params,
+        }) => Some((function_name, params)),
+        _ => None,
+    }
+}
 
 /// Shared state for tracking replay position across all stub functions.
 #[derive(Clone)]
@@ -209,28 +231,24 @@ impl Handler for ReplayHandler {
             let total_expected = expected_events.len();
             let mut shutdown_rx = shutdown_receiver.receiver;
 
-            // Collect WasmCall events to replay
-            let calls_to_replay: Vec<(usize, String, Vec<u8>)> = expected_events
+            // Collect WasmCall events to replay. Init is on the actor's queue
+            // already, since before this handler was set up, so these come after
+            // it. Its events are verified with the others, as `event_rx` was on
+            // the chain before it runs.
+            let init_is_queued = recorded_init(&expected_events).is_some();
+            let calls_to_replay: Vec<(String, Vec<u8>)> = expected_events
                 .iter()
-                .enumerate()
-                .filter_map(|(idx, event)| {
-                    let payload = crate::events::decode_chain_event_payload(&event.data)?;
-                    match payload {
-                        ChainEventPayload::Wasm(WasmEventData::WasmCall {
-                            function_name,
-                            params,
-                        }) => {
-                            // Encode params Value back to CGRF bytes for the call
-                            let params_bytes = packr_core::abi::encode(&params).unwrap_or_default();
-                            Some((idx, function_name, params_bytes))
-                        }
-                        _ => None,
-                    }
+                .filter_map(wasm_call)
+                .skip(usize::from(init_is_queued))
+                .map(|(function_name, params)| {
+                    // Encode params Value back to CGRF bytes for the call
+                    let params_bytes = packr_core::abi::encode(&params).unwrap_or_default();
+                    (function_name, params_bytes)
                 })
                 .collect();
 
             info!(
-                "Replay: found {} WasmCall events to replay out of {} total events",
+                "Replay: found {} WasmCall events to replay after init, out of {} total events",
                 calls_to_replay.len(),
                 total_expected
             );
@@ -309,8 +327,7 @@ impl Handler for ReplayHandler {
             });
 
             let total_calls = calls_to_replay.len();
-            for (call_num, (_idx, function_name, params)) in calls_to_replay.into_iter().enumerate()
-            {
+            for (call_num, (function_name, params)) in calls_to_replay.into_iter().enumerate() {
                 // Log progress every 1000 calls
                 if call_num % 1000 == 0 {
                     info!("Replay: progress {}/{} calls", call_num, total_calls);
@@ -348,9 +365,21 @@ impl Handler for ReplayHandler {
             }
 
             // Wait for verification task to complete
-            let verified_count = verification_task
-                .await
-                .map_err(|e| anyhow::anyhow!("Verification task panicked: {:?}", e))?;
+            // (nor longer than the actor: its init, which nobody here waited for,
+            // may have failed, or not be over)
+            let verified_count = tokio::select! {
+                biased;
+                verified = verification_task => {
+                    verified.map_err(|e| anyhow::anyhow!("Verification task panicked: {:?}", e))?
+                }
+                _ = &mut shutdown_rx => {
+                    if let Ok(msg) = divergence_rx.try_recv() {
+                        return Err(anyhow::anyhow!("Replay failed: {}", msg));
+                    }
+                    info!("Replay: shutdown received before all events were verified");
+                    return Ok(());
+                }
+            };
 
             // Final check for any divergence message
             if let Ok(msg) = divergence_rx.try_recv() {

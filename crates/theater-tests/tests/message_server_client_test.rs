@@ -99,7 +99,9 @@ async fn message_server_client_request_roundtrips_through_handler() {
     });
     let (setup_tx, setup_rx) = oneshot::channel();
     theater_tx
-        .send(TheaterCommand::SetupActor {
+        .send(TheaterCommand::SpawnActor {
+            actor_id: None,
+            wait: true,
             wasm_bytes,
             name: Some("state-client-test".to_string()),
             manifest: Some(manifest("state-client-test")),
@@ -108,33 +110,14 @@ async fn message_server_client_request_roundtrips_through_handler() {
             subscription_tx: None,
             parent_id: None,
         })
-        .expect("send SetupActor");
+        .expect("send SpawnActor");
     let actor_id = timeout(Duration::from_secs(10), setup_rx)
         .await
         .expect("setup timeout")
         .expect("setup channel")
         .expect("setup ok");
 
-    // ---- run init so the actor calls register() and joins the message router ----
-    let (h_tx, h_rx) = oneshot::channel();
-    theater_tx
-        .send(TheaterCommand::GetActorHandle {
-            actor_id: actor_id.clone(),
-            response_tx: h_tx,
-        })
-        .expect("send GetActorHandle");
-    let handle = timeout(Duration::from_secs(5), h_rx)
-        .await
-        .expect("handle timeout")
-        .expect("handle channel")
-        .expect("handle present");
-    handle
-        .call_function(
-            "theater:simple/actor.init".to_string(),
-            Value::Tuple(vec![]),
-        )
-        .await
-        .expect("init call");
+    // its init has run, so the actor has called register() and joined the message router
 
     // register() runs inside init; give the router a moment to record the mailbox.
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -184,7 +167,9 @@ async fn a_call_to_a_missing_export_errors_and_the_actor_keeps_running() {
         std::fs::read(wasm_path()).expect("read state-client-test wasm (see the test above)");
     let (setup_tx, setup_rx) = oneshot::channel();
     theater_tx
-        .send(TheaterCommand::SetupActor {
+        .send(TheaterCommand::SpawnActor {
+            actor_id: None,
+            wait: true,
             wasm_bytes,
             name: Some("state-client-test".to_string()),
             manifest: Some(manifest("state-client-test")),
@@ -193,7 +178,7 @@ async fn a_call_to_a_missing_export_errors_and_the_actor_keeps_running() {
             subscription_tx: None,
             parent_id: None,
         })
-        .expect("send SetupActor");
+        .expect("send SpawnActor");
     let actor_id = timeout(Duration::from_secs(10), setup_rx)
         .await
         .expect("setup timeout")
@@ -211,13 +196,6 @@ async fn a_call_to_a_missing_export_errors_and_the_actor_keeps_running() {
         .expect("handle timeout")
         .expect("handle channel")
         .expect("handle present");
-    handle
-        .call_function(
-            "theater:simple/actor.init".to_string(),
-            Value::Tuple(vec![]),
-        )
-        .await
-        .expect("init call");
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     // a function the actor doesn't export: the caller gets FunctionNotFound
@@ -263,7 +241,9 @@ async fn spawn_initialized(
         std::fs::read(wasm_path()).expect("read state-client-test wasm (see the first test)");
     let (setup_tx, setup_rx) = oneshot::channel();
     theater_tx
-        .send(TheaterCommand::SetupActor {
+        .send(TheaterCommand::SpawnActor {
+            actor_id: None,
+            wait: true,
             wasm_bytes,
             name: Some("state-client-test".to_string()),
             manifest: Some(manifest("state-client-test")),
@@ -272,7 +252,7 @@ async fn spawn_initialized(
             subscription_tx: None,
             parent_id: None,
         })
-        .expect("send SetupActor");
+        .expect("send SpawnActor");
     let actor_id = timeout(Duration::from_secs(10), setup_rx)
         .await
         .expect("setup timeout")
@@ -290,13 +270,6 @@ async fn spawn_initialized(
         .expect("handle timeout")
         .expect("handle channel")
         .expect("handle present");
-    handle
-        .call_function(
-            "theater:simple/actor.init".to_string(),
-            Value::Tuple(vec![]),
-        )
-        .await
-        .expect("init call");
     tokio::time::sleep(Duration::from_millis(200)).await;
     (actor_id, handle)
 }

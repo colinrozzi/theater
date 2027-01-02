@@ -5370,7 +5370,9 @@ mod child_config_tests {
             let served_t = served.clone();
             tokio::spawn(async move {
                 while let Some(op) = op_rx.recv().await {
-                    let theater::ActorOperation::CallFunctionPack { response_tx, .. } = op;
+                    let theater::ActorOperation::CallFunctionPack { response_tx, .. } = op else {
+                        panic!("not a call")
+                    };
                     served_t.fetch_add(1, Ordering::Relaxed);
                     let _ = response_tx.send(Ok(vec![]));
                 }

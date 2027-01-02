@@ -90,6 +90,8 @@ async fn spawner(
     };
     let (s_tx, s_rx) = oneshot::channel();
     tx.send(TheaterCommand::SpawnActor {
+        actor_id: None,
+        wait: true,
         wasm_bytes: read(
             "supervisor-replay-test",
             "supervisor_replay_test_actor.wasm",

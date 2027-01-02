@@ -5,11 +5,15 @@ package = "target/wasm32-unknown-unknown/release/supervisor_actor.wasm"
 [[handler]]
 type = "self"
 
-# Spawn child actors (control plane). Requires the `runtime` capability to be
-# granted (it default-denies); grant it in this actor's permission policy.
+# Spawn child actors (control plane). Denied without the grant below.
 [[handler]]
 type = "runtime"
 
-# Monitor children so their terminal events reach handle-lifecycle-event.
+# Monitor children so their terminal events reach handle-actor-event.
 [[handler]]
 type = "lifecycle"
+
+# It may spawn actors, and stop those it spawned.
+[permission_policy.runtime]
+type = "restrict"
+config = { children = true }

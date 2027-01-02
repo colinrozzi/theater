@@ -67,25 +67,60 @@ with the instance, answer it as an error.
 *Decided 2026-12-25, with the one above; #300 stopped arguments of the wrong type ending an
 actor.*
 
-## Nothing an actor waits for on the network should hold up its other callers
+## An actor that waits holds up itself, never the runtime
 
-An actor handles one call at a time, so a host function that waits holds up everyone who
-calls that actor. Where the wait depends on another machine, there is a form that returns
-at once and tells the actor the outcome later, as an event.
+An actor handles one call at a time, so a host function that waits holds up that actor and
+whoever calls it. That's fine. What must never happen is that the whole runtime waits with
+it: every other actor goes on, and the waiting one can still be killed.
 
-**Why:** `tcp.connect` waits up to 10 s for an address that doesn't answer. An actor that
-drives several peers, such as ntwk's syncer, was held up for all of them by one machine
-that was off. An actor per peer also works around that (ntwk PR 23), but then every
-application has to build it.
+**Why:** an actor that simply waits is often the simplest one to write and to read. In
+Colin's words: "the goal is that the entire runtime does not lock up, not that any specific
+actor doesn't wait. I think having actors that wait on things like that actually makes a lot
+of sense and simplifies implementations a lot of the time".
 
-**So:** `tcp.connect-async` answers an id, and `on-connect` gets the connection or the error
-under that id, the way data and accepted connections arrive. An actor with other callers
-uses it; `connect` stays for one that has nothing else to do. What the actor started ends
-with the actor: a connect still under way is dropped and its socket closed.
+**So:** nothing in the runtime's command loop, or in the delivery of events, waits for an
+actor's code or for the network; where something still can
+([docs](docs/messaging-and-lifecycle-behavior.md), "Known gaps"), that's a bug to fix. An
+actor that must go on answering gives the waiting to another actor: `runtime.spawn`,
+without `wait`, starts one whose init does the waiting, and hands over its chain from the
+first event. Keeper's fetcher of packages is to be one. Where one actor has many waits at
+once, a host function may also have a form that returns at once and tells the outcome later,
+as an event: `tcp.connect-async` answers an id, and `on-connect` gets the connection or the
+error under it. That's there for an actor that wants it, not something every host function
+needs. What the actor started ends with the actor: a connect still under way is dropped and
+its socket closed.
 
-*The async connector: Colin, 2026-12-30: "I'm happy with an async connector" (tickets
-t-a5909d and t-6bf7ce). The general rule, the reasons and the shape (one event, the
-connection's own id) were decided in building, ticket t-6bf7ce.*
+*The goal, and that an actor may wait: Colin, 2027-01-01, in the words above (ticket
+t-ffb054d601ce). That changes what stood here before, that nothing an actor waits for on the
+network should hold up its other callers. The rules under "So" were decided in building, same
+ticket. The async connector: Colin, 2026-12-30: "I'm happy with an async connector" (tickets
+t-a5909d and t-6bf7ce); its shape was decided in building, ticket t-6bf7ce.*
+
+## There is one way to start an actor, and its init comes first
+
+`runtime.spawn` is the only function that starts an actor, and `SpawnActor` the only command
+behind it. The runtime puts init on the new actor's queue before it starts the actor's
+task, and so before it registers or announces the actor: no call comes before init, whoever
+makes it, the actor's own handlers too.
+
+**Why:** how an actor starts is what everything else relies on. With several functions and two
+commands, each order of steps had its own gaps: an actor could be found and called before its
+init, or be left without one. In Colin's words: "I think the rebuilds are worth it, they are
+within our control and simplicity and clarity in things like the spawn path are of the utmost
+importance".
+
+**So:** something new about starting is an option of `spawn`, not a function beside it. That
+changes its signature, so an actor built on the old one is refused at setup, and is rebuilt.
+Nobody can ask for an actor without init. Where a manifest has a replay handler, the recorded
+init is the one the runtime queues, in the same place. What runs an actor's code goes through
+its queue, `get-state` too. `spawn` doesn't wait for a child's end: whoever wants to know of it
+monitors the child.
+
+*One function, and the rebuilds: Colin, 2027-01-01, in the words above. Not waiting for the
+end: Colin, same day: "yes, lets drop the wait fo rthe end!" The order of the steps comes
+from the plan and its review, which Colin approved (ticket t-dec8ec). The plan left a replayed
+init to its handler; that the runtime queues it too was decided in building, same ticket, as
+a call could come before it.*
 
 ## A file in the store is whole or not there
 

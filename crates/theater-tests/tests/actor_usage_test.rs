@@ -78,7 +78,9 @@ async fn usage_counts_calls_their_time_and_memory() {
     });
     let (setup_tx, setup_rx) = oneshot::channel();
     theater_tx
-        .send(TheaterCommand::SetupActor {
+        .send(TheaterCommand::SpawnActor {
+            actor_id: None,
+            wait: true,
             wasm_bytes,
             name: Some("usage-child".to_string()),
             manifest: Some(ManifestConfig {
@@ -97,18 +99,18 @@ async fn usage_counts_calls_their_time_and_memory() {
             subscription_tx: None,
             parent_id: None,
         })
-        .expect("send SetupActor");
+        .expect("send SpawnActor");
     let id = timeout(OP_TIMEOUT, setup_rx)
         .await
         .expect("setup timed out")
         .expect("setup channel closed")
         .expect("setup failed");
 
-    // Set up, not yet called: its memory is known, no calls.
+    // Started: its memory is known, and its init is a call.
     let before = usage(&theater_tx, id)
         .await
         .expect("a running actor has usage");
-    assert_eq!(before.calls, 0, "{before:?}");
+    assert_eq!(before.calls, 1, "{before:?}");
     assert!(
         before.memory_bytes > 0 && before.memory_bytes % 65536 == 0,
         "{before:?}"
@@ -139,7 +141,7 @@ async fn usage_counts_calls_their_time_and_memory() {
     let after = usage(&theater_tx, id)
         .await
         .expect("a running actor has usage");
-    assert_eq!(after.calls, 2, "{after:?}");
+    assert_eq!(after.calls, 3, "{after:?}");
     assert!(after.call_time > Duration::ZERO, "{after:?}");
     assert!(after.memory_bytes >= before.memory_bytes, "{after:?}");
 

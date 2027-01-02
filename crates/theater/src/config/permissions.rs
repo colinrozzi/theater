@@ -412,11 +412,11 @@ pub struct RuntimePermissions {
     /// subscribe-to-spawns.
     #[serde(default)]
     pub inspect: bool,
-    /// Mutating control: spawn / spawn-and-wait / stop / kill any actor, and
+    /// Mutating control: spawn / stop / kill any actor, and
     /// shut the runtime down.
     #[serde(default)]
     pub mutate: bool,
-    /// Control over its own children only (0284): spawn / spawn-and-wait, and
+    /// Control over its own children only (0284): spawn, and
     /// stop / kill / get-actor-* / list-actors for the actors this actor
     /// spawned, which its runtime handler remembers. Never another actor, never
     /// shutdown-runtime. `mutate` includes it.

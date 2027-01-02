@@ -67,11 +67,6 @@ pub enum Commands {
     #[command(name = "spawn")]
     Spawn(commands::spawn::SpawnArgs),
 
-    /// Set up an actor with a local runtime, but do not call its init
-    /// export. The replay path uses this; otherwise drive init yourself.
-    #[command(name = "setup")]
-    Setup(commands::setup::SetupArgs),
-
     /// Generate shell completion scripts
     #[command(name = "completion")]
     Completion(commands::completion::CompletionArgs),
@@ -109,9 +104,6 @@ pub async fn run(
                 .await
                 .map_err(anyhow::Error::from),
             Commands::Spawn(args) => commands::spawn::execute_spawn(args, &ctx)
-                .await
-                .map_err(anyhow::Error::from),
-            Commands::Setup(args) => commands::setup::execute_async(args, &ctx)
                 .await
                 .map_err(anyhow::Error::from),
             Commands::Completion(args) => commands::completion::execute_async(args, &ctx)

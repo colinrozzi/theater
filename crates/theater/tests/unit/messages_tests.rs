@@ -64,6 +64,8 @@ async fn test_theater_command_spawn_actor() {
     let (tx, _rx) = oneshot::channel();
 
     let command = TheaterCommand::SpawnActor {
+        actor_id: None,
+        wait: true,
         wasm_bytes: vec![0, 1, 2, 3],
         name: Some(actor_name.clone()),
         manifest: None,

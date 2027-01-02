@@ -573,13 +573,10 @@ async fn do_request(
         body_bytes.extend_from_slice(&chunk);
     }
 
-    let body_list = Value::List {
-        elem_type: ValueType::U8,
-        items: body_bytes.iter().map(|b| Value::U8(*b)).collect(),
-    };
+    // One buffer, not a `Value` a byte: the same on the wire.
     let body = Value::Option {
-        inner_type: body_list.infer_type(),
-        value: Some(Box::new(body_list)),
+        inner_type: ValueType::List(Box::new(ValueType::U8)),
+        value: Some(Box::new(Value::Bytes(body_bytes))),
     };
 
     Ok(Value::Record {
@@ -685,6 +682,44 @@ mod tests {
             }
         });
         (port, landed)
+    }
+
+    /// A body as large as the default limit arrives whole, in one buffer: a
+    /// `Value` a byte took most of a gigabyte for it.
+    #[tokio::test]
+    async fn a_10_mib_body_is_one_buffer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let sent: Vec<u8> = (0..DEFAULT_MAX_RESPONSE_BYTES)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let serving = sent.clone();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut vec![0u8; 4096]).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                serving.len()
+            );
+            sock.write_all(head.as_bytes()).await.unwrap();
+            sock.write_all(&serving).await.unwrap();
+        });
+        let answer = get(&["127.0.0.1"], open_grant(), port).await.unwrap();
+        let Value::Record { fields, .. } = answer else {
+            panic!("not a record")
+        };
+        let body = fields.into_iter().find(|(k, _)| k == "body").unwrap().1;
+        let Value::Option {
+            value: Some(body), ..
+        } = body
+        else {
+            panic!("no body")
+        };
+        assert!(
+            matches!(*body, Value::Bytes(got) if got == sent),
+            "not the bytes, in one buffer"
+        );
     }
 
     async fn get(

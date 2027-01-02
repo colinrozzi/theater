@@ -213,6 +213,7 @@ its state once in `init` and mutates it directly.
   chain records only call I/O. (Format change; chain events shrink.)
 - **`GetActorState` / `get-actor-state`**: call the actor's `get-state` export if
   present (`has_export`), else return opaque/none. Replaces reading held state.
+  It's a call like any other, in its turn on the actor's operation queue.
 - **Replay**: unchanged in principle — re-run recorded calls; state rebuilds by
   deterministic re-execution. Verify recorded outputs (not a state blob).
 

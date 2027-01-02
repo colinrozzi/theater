@@ -95,7 +95,9 @@ async fn setup_actor(
     });
     let (tx, rx) = oneshot::channel();
     theater_tx
-        .send(TheaterCommand::SetupActor {
+        .send(TheaterCommand::SpawnActor {
+            actor_id: None,
+            wait: true,
             wasm_bytes,
             name: Some(name.to_string()),
             manifest: Some(manifest),
@@ -104,7 +106,7 @@ async fn setup_actor(
             subscription_tx: Some(event_tx),
             parent_id: None,
         })
-        .expect("send SetupActor");
+        .expect("send SpawnActor");
     timeout(Duration::from_secs(10), rx)
         .await
         .expect("setup timeout")
@@ -203,7 +205,7 @@ async fn replay_reconstructs_in_module_state_full_runtime() {
     )
     .await;
 
-    // Grab the actor handle and drive: init, increment x2, get-count. Each call
+    // Init has run. Grab the actor handle and drive: increment x2, get-count. Each call
     // records WasmCall/WasmResult events on the actor's chain.
     let (h_tx, h_rx) = oneshot::channel();
     theater_tx
@@ -219,7 +221,6 @@ async fn replay_reconstructs_in_module_state_full_runtime() {
         .expect("handle present");
 
     for func in [
-        "theater:simple/actor.init",
         "theater:simple/state-test.increment",
         "theater:simple/state-test.increment",
         "theater:simple/state-test.get-count",
@@ -270,10 +271,10 @@ async fn replay_reconstructs_in_module_state_full_runtime() {
 
     // NB: do NOT stop the record actor here. Stopping it now would let the
     // runtime process the record actor's `ActorShutdownComplete` (finding
-    // `actors.is_empty()`) in the window *before* the replay actor's `SetupActor`
+    // `actors.is_empty()`) in the window *before* the replay actor's `SpawnActor`
     // reaches the command channel — the runtime then auto-exits (its `try_recv`
     // mitigation only catches an already-enqueued command), dropping the replay
-    // `SetupActor`'s `response_tx` and failing setup with `RecvError`. Keeping the
+    // `SpawnActor`'s `response_tx` and failing setup with `RecvError`. Keeping the
     // record actor alive across the replay setup keeps the actor-set non-empty at
     // the setup boundary, so the runtime never auto-exits mid-transition. Both
     // actors are stopped together at the end. (This is a test-harness reuse race

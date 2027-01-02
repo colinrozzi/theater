@@ -101,6 +101,12 @@ pub enum ActorOperation {
         /// Channel to send the result back to the caller
         response_tx: oneshot::Sender<Result<Vec<u8>, ActorError>>,
     },
+    /// Retrieve the actor's current state. An operation like any call, as it is
+    /// one: it runs the guest's `get-state`, in its turn, so after init.
+    GetState {
+        /// Channel to send state back to the caller
+        response_tx: oneshot::Sender<Result<Value, ActorError>>,
+    },
 }
 
 #[derive(Debug)]
@@ -129,11 +135,6 @@ pub enum ActorControl {
 
 #[derive(Debug)]
 pub enum ActorInfo {
-    /// Retrieve the actor's current state
-    GetState {
-        /// Channel to send state back to the caller
-        response_tx: oneshot::Sender<Result<Value, ActorError>>,
-    },
     /// Retrieve the actor's current processing state
     GetStatus {
         /// Channel to send processing state back to the caller

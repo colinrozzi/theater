@@ -43,7 +43,7 @@ use super::types::ActorInfo;
 /// channels. It's responsible for starting the actor, setting up its capabilities via handlers,
 /// executing operations, and ensuring proper shutdown.
 /// The export the runtime calls to start an actor; its err stops the actor (0279).
-const INIT_EXPORT: &str = "theater:simple/actor.init";
+pub(crate) const INIT_EXPORT: &str = "theater:simple/actor.init";
 
 pub struct ActorRuntime;
 
@@ -738,12 +738,10 @@ impl ActorRuntime {
         let mut info_handle = {
             let actor_instance_wrapper = actor_instance_wrapper.clone();
             let actor_phase_manager = actor_phase_manager.clone();
-            let theater_tx = theater_tx.clone();
 
             executor.spawn(Box::pin(Self::info_loop(
                 info_rx,
                 actor_instance_wrapper,
-                theater_tx,
                 actor_phase_manager,
             )))
         };
@@ -962,10 +960,15 @@ impl ActorRuntime {
         // them says the channel closed.)
         if let Some(failed) = actor_phase_manager.failure() {
             operation_rx.close();
-            while let Ok(ActorOperation::CallFunctionPack { response_tx, .. }) =
-                operation_rx.try_recv()
-            {
-                let _ = response_tx.send(Err(failed.clone()));
+            while let Ok(op) = operation_rx.try_recv() {
+                match op {
+                    ActorOperation::CallFunctionPack { response_tx, .. } => {
+                        let _ = response_tx.send(Err(failed.clone()));
+                    }
+                    ActorOperation::GetState { response_tx } => {
+                        let _ = response_tx.send(Err(failed.clone()));
+                    }
+                }
             }
         }
     }
@@ -977,6 +980,13 @@ impl ActorRuntime {
         actor_phase_manager: ActorPhaseManager,
     ) {
         match op {
+            ActorOperation::GetState { response_tx } => {
+                let state =
+                    Self::get_state(actor_instance_wrapper, theater_tx, &actor_phase_manager).await;
+                if let Err(e) = response_tx.send(state) {
+                    error!("Failed to send state response: {:?}", e);
+                }
+            }
             ActorOperation::CallFunctionPack {
                 name,
                 params,
@@ -1048,6 +1058,50 @@ impl ActorRuntime {
         }
     }
 
+    /// The actor's state, which lives inside its module: what its optional
+    /// `theater:simple/actor.get-state` export answers. An actor without that
+    /// export is opaque and reports unit. A failed actor is not run, not even for
+    /// this: it answers why it failed.
+    async fn get_state(
+        actor_instance_wrapper: &Arc<RwLock<Option<PackInstance>>>,
+        theater_tx: &UnboundedSender<TheaterCommand>,
+        actor_phase_manager: &ActorPhaseManager,
+    ) -> Result<Value, ActorError> {
+        if let Some(failed) = actor_phase_manager.failure() {
+            return Err(failed);
+        }
+        let mut guard = actor_instance_wrapper.write().await;
+        let Some(instance) = guard.as_mut() else {
+            return Err(ActorError::UnexpectedError(
+                "Actor instance not found".to_string(),
+            ));
+        };
+        let has_get_state = instance
+            .has_export("theater:simple/actor", "get-state")
+            .await
+            .unwrap_or(false);
+        if !has_get_state {
+            return Ok(Value::Tuple(vec![]));
+        }
+        match instance
+            .call_value("theater:simple/actor.get-state", &Value::Tuple(vec![]))
+            .await
+        {
+            Ok(state) => Ok(state),
+            // A trap here ends the actor like any other.
+            Err(e) if instance.trapped().is_some() => {
+                let error = ActorError::Panicked(format!("{e:#}"));
+                error!("get-state trapped: {}", error);
+                Self::fail(actor_phase_manager, theater_tx, instance.id(), &error);
+                Err(error)
+            }
+            Err(e) => {
+                error!("get-state export failed: {:#}", e);
+                Ok(Value::Tuple(vec![]))
+            }
+        }
+    }
+
     /// The actor trapped, or its init answered err: nothing runs in it again,
     /// and the runtime ends it with this error as the reason, which is how its
     /// supervisor hears.
@@ -1067,7 +1121,6 @@ impl ActorRuntime {
     async fn info_loop(
         mut info_rx: Receiver<ActorInfo>,
         actor_instance_wrapper: Arc<RwLock<Option<PackInstance>>>,
-        theater_tx: UnboundedSender<TheaterCommand>,
         actor_phase_manager: ActorPhaseManager,
     ) {
         // Handle info requests
@@ -1087,68 +1140,6 @@ impl ActorRuntime {
 
                         if let Err(e) = response_tx.send(Ok(status)) {
                             error!("Failed to send status response: {:?}", e);
-                        }
-                    }
-                    ActorInfo::GetState { response_tx } => {
-                        // State lives inside the module now. Inspect it by calling
-                        // the actor's optional `theater:simple/actor.get-state`
-                        // export (has_export-gated, like the other optional actor
-                        // exports); an actor that doesn't export it is opaque and
-                        // reports unit. A failed actor is not run, not even for
-                        // this: it answers why it failed.
-                        let mut guard = actor_instance_wrapper.write().await;
-                        if let Some(failed) = actor_phase_manager.failure() {
-                            let _ = response_tx.send(Err(failed));
-                            continue;
-                        }
-                        match &mut *guard {
-                            Some(instance) => {
-                                let has_get_state = instance
-                                    .has_export("theater:simple/actor", "get-state")
-                                    .await
-                                    .unwrap_or(false);
-                                let state = if has_get_state {
-                                    match instance
-                                        .call_value(
-                                            "theater:simple/actor.get-state",
-                                            &Value::Tuple(vec![]),
-                                        )
-                                        .await
-                                    {
-                                        Ok(v) => v,
-                                        // A trap here ends the actor like any other.
-                                        Err(e) if instance.trapped().is_some() => {
-                                            let error = ActorError::Panicked(format!("{e:#}"));
-                                            error!("get-state trapped: {}", error);
-                                            Self::fail(
-                                                &actor_phase_manager,
-                                                &theater_tx,
-                                                instance.id(),
-                                                &error,
-                                            );
-                                            let _ = response_tx.send(Err(error));
-                                            continue;
-                                        }
-                                        Err(e) => {
-                                            error!("get-state export failed: {:#}", e);
-                                            Value::Tuple(vec![])
-                                        }
-                                    }
-                                } else {
-                                    // Opaque: actor exposes no get-state export.
-                                    Value::Tuple(vec![])
-                                };
-                                if let Err(e) = response_tx.send(Ok(state)) {
-                                    error!("Failed to send state response: {:?}", e);
-                                }
-                            }
-                            None => {
-                                let err =
-                                    ActorError::UnexpectedError("Actor instance not found".to_string());
-                                if let Err(e) = response_tx.send(Err(err)) {
-                                    error!("Failed to send state error response: {:?}", e);
-                                }
-                            }
                         }
                     }
                     ActorInfo::GetExportHashes { response_tx } => {
@@ -1217,9 +1208,21 @@ impl ActorRuntime {
             .await;
 
         let started = std::time::Instant::now();
-        let call_result = actor_instance
-            .call_function_with_value(name, params_value)
-            .await;
+        // An actor may have no init, as a package run on its own: then there's
+        // nothing to do for it to be started, and its chain says it is, which is
+        // where a watcher looks.
+        let no_init = name == INIT_EXPORT
+            && !actor_instance
+                .has_export("theater:simple/actor", "init")
+                .await
+                .unwrap_or(true);
+        let call_result = if no_init {
+            Ok(vec![])
+        } else {
+            actor_instance
+                .call_function_with_value(name, params_value)
+                .await
+        };
         actor_instance
             .usage
             .record_call(started.elapsed(), actor_instance.memory_size());

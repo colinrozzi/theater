@@ -37,9 +37,6 @@ pack_types! {
         missing-interface(string),
         missing-metadata(string),
         init-failed(string),
-        child-panicked(string),
-        child-stopped(string),
-        timeout(string),
         internal(string),
     }
 
