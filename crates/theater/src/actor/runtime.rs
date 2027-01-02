@@ -1020,17 +1020,6 @@ impl ActorRuntime {
                     }
                 };
                 let id = actor_instance.id();
-                // An actor may have no init, as a package run on its own: then
-                // there's nothing to do for it to be started.
-                if name == INIT_EXPORT
-                    && !actor_instance
-                        .has_export("theater:simple/actor", "init")
-                        .await
-                        .unwrap_or(true)
-                {
-                    let _ = response_tx.send(Ok(vec![]));
-                    return;
-                }
                 match Self::execute_call_pack(actor_instance, &name, params, theater_tx).await {
                     Ok(result) => {
                         if let Err(e) = response_tx.send(Ok(result)) {
@@ -1219,9 +1208,21 @@ impl ActorRuntime {
             .await;
 
         let started = std::time::Instant::now();
-        let call_result = actor_instance
-            .call_function_with_value(name, params_value)
-            .await;
+        // An actor may have no init, as a package run on its own: then there's
+        // nothing to do for it to be started, and its chain says it is, which is
+        // where a watcher looks.
+        let no_init = name == INIT_EXPORT
+            && !actor_instance
+                .has_export("theater:simple/actor", "init")
+                .await
+                .unwrap_or(true);
+        let call_result = if no_init {
+            Ok(vec![])
+        } else {
+            actor_instance
+                .call_function_with_value(name, params_value)
+                .await
+        };
         actor_instance
             .usage
             .record_call(started.elapsed(), actor_instance.memory_size());

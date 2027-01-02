@@ -228,7 +228,8 @@ out a handle to an actor, and only to a registered one. `get-actor-state` runs t
 guest's `get-state`, so it waits its turn in the same queue; the loop doesn't wait
 for the answer. An actor whose manifest has a replay handler gets no init from the
 runtime, as the handler replays the recorded one. An actor that exports no init has
-nothing to do at its start, and is started.
+nothing to do at its start, and is started: its chain has init's call and result all
+the same.
 
 **A child outlives its spawner.** Nothing ends the children of an actor that ends,
 also if it's killed during the call of `spawn`: the runtime finishes that start,

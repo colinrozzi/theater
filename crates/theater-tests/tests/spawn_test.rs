@@ -782,6 +782,11 @@ async fn an_actor_without_an_init_starts() {
         assert!(started.is_ok(), "wait {wait}: {started:?}");
         // opaque, and running
         assert_eq!(state_of(&tx, id).await, Ok(Value::Tuple(vec![])));
-        assert!(events.try_recv().is_err(), "nothing was called");
+        // its chain says it's started, as any other's
+        for what in ["WasmCall", "WasmResult"] {
+            let (_, event) = events.try_recv().expect("init's call and its result");
+            let event = format!("{:?}", decode_chain_event_payload(&event.data));
+            assert!(event.contains(what) && event.contains(INIT), "{event}");
+        }
     }
 }
