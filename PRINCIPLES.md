@@ -114,6 +114,23 @@ a recent write. Storing the same content again repairs a file of the wrong lengt
 
 *Decided in building, ticket t-3c173d.*
 
+## A filesystem handler has one root, and its lists narrow within it
+
+An actor's filesystem is one root. Several places in it, each read-only or writable, are
+given by `allowed_paths` and `write_paths`, not by more roots. The lists hold for the
+actor's children: a child with its own root has them in terms of that root.
+
+**Why:** an actor's paths are relative to its root. With several roots, each would need a
+name or an order, and a mode that says again what `write_paths` says. And a child gets at
+most what its spawner has, which only holds if a path means the same place for both.
+
+**So:** grant an actor the nearest directory that holds all it needs, and list the paths. A
+permission that means something only beside a handler's config must be put in the child's
+terms at spawn (`Handler::permissions_for_child`). A child root with nothing allowed in
+it is refused.
+
+*Decided in the plan and plan review on ticket t-9fe8f0 (2027-01-01).*
+
 ## Where it's going: a whole Theater node in the browser
 
 The long-term goal is to run a full Theater node in a browser tab, so front ends can be
