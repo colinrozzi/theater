@@ -223,10 +223,12 @@ the caller's own lifecycle handler, which the runtime handler reaches through
 `theater-tests/tests/spawn_test.rs`.)
 
 **Init comes before any other call**, whoever makes it. `SpawnActor` is one turn
-of the runtime's command loop (`TheaterRuntime::spawn_actor`): set the actor up,
-queue its init, register it, tell spawn subscribers, answer. Only the loop hands
-out a handle to an actor, and only to a registered one. `get-actor-state` runs the
-guest's `get-state`, so it waits its turn in the same queue; the loop doesn't wait
+of the runtime's command loop (`TheaterRuntime::spawn_actor`): queue its init,
+set the actor up, register it, tell spawn subscribers, answer. Init is on the
+queue before the actor's task starts, so its own handlers, which have its handle
+from setup on, come after init too. Everyone else gets a handle from the loop,
+and only to a registered actor. `get-actor-state` runs the guest's `get-state`,
+so it waits its turn in the same queue; the loop doesn't wait
 for the answer. An actor whose manifest has a replay handler is given the recorded
 init in the same place, whatever initial state the spawn has, and the handler
 replays the calls after it; with a chain that doesn't begin with init there is

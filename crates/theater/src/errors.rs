@@ -31,8 +31,8 @@ pub enum SpawnError {
     #[error("actor setup task ended without reporting a result")]
     SetupChannelClosed,
 
-    /// The actor ended itself while it was set up, so its `init` couldn't be
-    /// queued. Nobody was told of it, and it's gone.
+    /// One of the actor's handlers ended it while it was set up, so its `init`
+    /// didn't run, or was cut off. Nobody was told of the actor, and it's gone.
     #[error("the actor ended before its init: {0}")]
     NotStarted(ActorError),
 

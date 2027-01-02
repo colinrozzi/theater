@@ -232,8 +232,9 @@ impl Handler for ReplayHandler {
             let mut shutdown_rx = shutdown_receiver.receiver;
 
             // Collect WasmCall events to replay. Init is on the actor's queue
-            // already, or has run: its events are verified with the others, as
-            // `event_rx` was on the chain before it.
+            // already, since before this handler was set up, so these come after
+            // it. Its events are verified with the others, as `event_rx` was on
+            // the chain before it runs.
             let init_is_queued = recorded_init(&expected_events).is_some();
             let calls_to_replay: Vec<(String, Vec<u8>)> = expected_events
                 .iter()

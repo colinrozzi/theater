@@ -99,8 +99,9 @@ t-a5909d and t-6bf7ce); its shape was decided in building, ticket t-6bf7ce.*
 ## There is one way to start an actor, and its init comes first
 
 `runtime.spawn` is the only function that starts an actor, and `SpawnActor` the only command
-behind it. The runtime puts init on the new actor's queue before it registers or announces
-the actor, so no call comes before init, whoever makes it.
+behind it. The runtime puts init on the new actor's queue before it starts the actor's
+task, and so before it registers or announces the actor: no call comes before init, whoever
+makes it, the actor's own handlers too.
 
 **Why:** how an actor starts is what everything else relies on. With several functions and two
 commands, each order of steps had its own gaps: an actor could be found and called before its

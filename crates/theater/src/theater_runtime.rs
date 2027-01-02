@@ -779,11 +779,11 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
     /// Starts an actor: see [`TheaterCommand::SpawnActor`], whose fields these are.
     ///
     /// All of it but init itself is one turn of the command loop, in this order:
-    /// set up, queue init, register, announce, answer. Only this loop gives
-    /// others a handle to the actor, and only once it's registered, so nobody can
-    /// queue a call before init. (The actor's own handlers get a handle in setup,
-    /// and only keep it until the guest asks for something; the replay handler
-    /// calls at once, and then there's no init from here.)
+    /// queue init, set up, register, announce, answer. Nobody can queue a call
+    /// before init: the queue is made here with init in it, the actor's own
+    /// handlers get a handle in setup, and everyone else from this loop, once the
+    /// actor is registered. Init runs as soon as setup is done, and what it or its
+    /// handlers ask of this loop is answered after that registration.
     ///
     /// The loop never waits for init: it runs in the actor's own task, and a
     /// task here tells its outcome. So an init may spawn actors itself. If the
@@ -958,6 +958,29 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
             }
         };
 
+        // Init goes on the queue before the actor's task is started, so it's the
+        // first there whoever calls: also a handler, which has the actor's handle
+        // from setup on, as the replay handler does. It runs once setup is done.
+        let init = match init_state {
+            None => None,
+            Some(init_state) => {
+                let handle = crate::actor::handle::ActorHandle::new(
+                    operation_tx.clone(),
+                    info_tx.clone(),
+                    control_tx.clone(),
+                );
+                match handle.init(actor_id, init_state) {
+                    Ok(init) => Some(init),
+                    Err(e) => {
+                        error!("Actor {} can't be given its init: {}", actor_id, e);
+                        self.chains.remove(&actor_id);
+                        let _ = response_tx.send(Err(SpawnError::NotStarted(e)));
+                        return;
+                    }
+                }
+            }
+        };
+
         // Start the actor in a detached task. The pack runtime (and the
         // wasmtime Engine inside it) is shared across every spawn —
         // `Arc::clone` is cheap and lets a future compile cache hit
@@ -1016,31 +1039,19 @@ impl<E: crate::executor::Spawn> TheaterRuntime<E> {
             }
         };
 
-        // Init is first in the queue, as nobody has the actor's handle yet.
-        let init = if let Some(init_state) = init_state {
-            let handle = crate::actor::handle::ActorHandle::new(
-                operation_tx.clone(),
-                info_tx.clone(),
-                control_tx.clone(),
-            );
-            match handle.init(actor_id, init_state) {
-                Ok(init) => Some(init),
-                // One of its handlers ended it in setup. It isn't in `actors`,
-                // so `TerminateActor` can't reach it: see that it ends. Its task
-                // then reports that, and its chain is removed.
-                Err(e) => {
-                    error!("Actor {} can't be given its init: {}", actor_id, e);
-                    let (ended_tx, _) = oneshot::channel();
-                    let _ = control_tx.try_send(ActorControl::Terminate {
-                        response_tx: ended_tx,
-                    });
-                    let _ = response_tx.send(Err(SpawnError::NotStarted(e)));
-                    return;
-                }
-            }
-        } else {
-            None
-        };
+        // One of its handlers ended it in setup, and its init won't run, or has
+        // been cut off. It isn't in `actors`, so `TerminateActor` can't reach it:
+        // see that it ends. Its task then reports that, and its chain is removed.
+        // (An init that failed doesn't close the queue: that waits for this loop.)
+        if operation_tx.is_closed() {
+            error!("Actor {} ended while it was set up", actor_id);
+            let (ended_tx, _) = oneshot::channel();
+            let _ = control_tx.try_send(ActorControl::Terminate {
+                response_tx: ended_tx,
+            });
+            let _ = response_tx.send(Err(SpawnError::NotStarted(ActorError::ChannelClosed)));
+            return;
+        }
 
         let process = ActorProcess {
             actor_id,

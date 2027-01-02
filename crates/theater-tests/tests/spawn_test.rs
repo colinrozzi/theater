@@ -791,16 +791,21 @@ async fn an_actor_without_an_init_starts() {
     }
 }
 
-/// The chain of a `spawn-test` that did its init in this mode and no more, in a
-/// file, with the manifest's handler that replays it.
+/// The chain of a `spawn-test` that did its init in this mode, and then was
+/// called so many times, in a file; with the manifest's handler that replays it.
 async fn recorded(
     tx: &mpsc::UnboundedSender<TheaterCommand>,
     init_mode: &str,
+    calls: usize,
 ) -> (tempfile::NamedTempFile, Vec<HandlerConfig>) {
     let (answer, mut events) = start(tx, None, wasm(), vec![], mode(init_mode), false);
-    answer.await.unwrap().unwrap();
+    let id = answer.await.unwrap().unwrap();
+    for _ in 0..calls {
+        assert_eq!(count_of(tx, id).await, Ok(Value::U32(0)));
+    }
     let mut chain = vec![];
-    loop {
+    let mut done = 0;
+    while done < 1 + calls {
         let (_, event) = timeout(SOON, events.recv()).await.unwrap().unwrap();
         let payload = decode_chain_event_payload(&event.data);
         chain.push(event);
@@ -810,7 +815,7 @@ async fn recorded(
                 WasmEventData::WasmResult { .. } | WasmEventData::WasmError { .. }
             ))
         ) {
-            break;
+            done += 1;
         }
     }
     let file = tempfile::NamedTempFile::new().unwrap();
@@ -821,14 +826,61 @@ async fn recorded(
     (file, vec![HandlerConfig::new("replay", replay)])
 }
 
-/// Of an actor that replays a chain, too: the recorded init comes before who
-/// hears of its birth and asks for its state or calls it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn who_hears_of_a_replayed_birth_comes_after_init() {
+/// What `count` answers who finds the actor by its id.
+async fn count_of(
+    tx: &mpsc::UnboundedSender<TheaterCommand>,
+    actor_id: TheaterId,
+) -> Result<Value, String> {
+    let (response_tx, response_rx) = oneshot::channel();
+    tx.send(TheaterCommand::GetActorHandle {
+        actor_id,
+        response_tx,
+    })
+    .unwrap();
+    let handle = response_rx.await.unwrap().expect("it's there");
+    let count = "theater:simple/spawn-test.count".to_string();
+    let called = handle.call_function(count, Value::Tuple(vec![])).await;
+    called.map_err(|e| e.to_string())
+}
+
+/// The calls after init are replayed after it, each once: the replay handler is
+/// at work before the actor is set up.
+async fn a_chain_with_calls_is_replayed() {
     let tx = runtime();
     let (answer, _events) = start(&tx, None, wasm(), vec![], mode(""), true);
     answer.await.unwrap().unwrap(); // it keeps the runtime up
-    let (_chain, replay) = recorded(&tx, "log:3").await;
+    let (chain, replay) = recorded(&tx, "log:3", 3).await;
+    let recorded_chain: Vec<ChainEvent> =
+        serde_json::from_slice(&std::fs::read(chain.path()).unwrap()).unwrap();
+    assert_eq!(recorded_chain.len(), 3 + 3 * 2, "init with a log, 3 calls");
+    for round in 0..50 {
+        let (answer, mut events) = start(&tx, None, wasm(), replay.clone(), mode(""), true);
+        let started = answer.await.unwrap();
+        assert!(started.is_ok(), "round {round}: {started:?}");
+        for expected in &recorded_chain {
+            let (_, event) = timeout(SOON, events.recv()).await.unwrap().unwrap();
+            assert_eq!(event.hash, expected.hash, "round {round}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_replayed_chain_with_calls_on_one_thread() {
+    a_chain_with_calls_is_replayed().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replayed_chain_with_calls_with_4_workers() {
+    a_chain_with_calls_is_replayed().await
+}
+
+/// Of an actor that replays a chain, too: the recorded init comes before who
+/// hears of its birth and asks for its state or calls it.
+async fn who_hears_of_a_replayed_birth() {
+    let tx = runtime();
+    let (answer, _events) = start(&tx, None, wasm(), vec![], mode(""), true);
+    answer.await.unwrap().unwrap(); // it keeps the runtime up
+    let (_chain, replay) = recorded(&tx, "log:3", 3).await;
     let (births_tx, mut births) = mpsc::channel(64);
     tx.send(TheaterCommand::SubscribeToSpawns {
         event_tx: births_tx,
@@ -841,16 +893,8 @@ async fn who_hears_of_a_replayed_birth_comes_after_init() {
             let state = state_of(&tx, id).await;
             assert_eq!(state, Ok(Value::U32(0)), "round {round}");
         } else {
-            let (response_tx, response_rx) = oneshot::channel();
-            tx.send(TheaterCommand::GetActorHandle {
-                actor_id: id,
-                response_tx,
-            })
-            .unwrap();
-            let handle = response_rx.await.unwrap().expect("born, so there");
-            let count = "theater:simple/spawn-test.count".to_string();
-            let called = handle.call_function(count, Value::Tuple(vec![])).await;
-            assert_eq!(called.unwrap(), Value::U32(0), "round {round}");
+            let called = count_of(&tx, id).await;
+            assert_eq!(called, Ok(Value::U32(0)), "round {round}");
         }
         assert_eq!(answer.await.unwrap().unwrap(), id);
         let (_, first) = events.try_recv().expect("init's call");
@@ -858,6 +902,16 @@ async fn who_hears_of_a_replayed_birth_comes_after_init() {
             &decode_chain_event_payload(&first.data).unwrap()
         ));
     }
+}
+
+#[tokio::test]
+async fn who_hears_of_a_replayed_birth_comes_after_init_on_one_thread() {
+    who_hears_of_a_replayed_birth().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_hears_of_a_replayed_birth_comes_after_init_with_4_workers() {
+    who_hears_of_a_replayed_birth().await
 }
 
 /// `wait` is for the recorded init, which runs once, with what it was recorded
@@ -868,7 +922,7 @@ async fn wait_answers_after_a_replayed_init() {
     let (answer, _events) = start(&tx, None, wasm(), vec![], mode(""), true);
     answer.await.unwrap().unwrap(); // it keeps the runtime up
 
-    let (chain, replay) = recorded(&tx, "log:3").await;
+    let (chain, replay) = recorded(&tx, "log:3", 0).await;
     let recorded_chain: Vec<ChainEvent> =
         serde_json::from_slice(&std::fs::read(chain.path()).unwrap()).unwrap();
     assert_eq!(recorded_chain.len(), 3, "init's call, its log, its result");
@@ -884,7 +938,7 @@ async fn wait_answers_after_a_replayed_init() {
         assert!(events.try_recv().is_err(), "init came once");
     }
 
-    let (_chain, replay) = recorded(&tx, "err").await;
+    let (_chain, replay) = recorded(&tx, "err", 0).await;
     let (answer, _events) = start(&tx, None, wasm(), replay, mode(""), true);
     let failed = answer.await.unwrap();
     assert!(matches!(failed, Err(SpawnError::Init(_))), "{failed:?}");

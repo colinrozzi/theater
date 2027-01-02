@@ -87,17 +87,16 @@ impl ActorHandle {
         }
     }
 
-    /// Queues a set-up actor's `theater:simple/actor.init`, with its encoded
-    /// initial state. For the runtime, before anyone else can reach the actor.
-    /// It doesn't wait, not even for room: the queue is empty then, and where it
-    /// isn't open the actor has ended. What it returns is init's result, to wait
+    /// Queues an actor's `theater:simple/actor.init`, with its encoded initial
+    /// state. For the runtime, before it starts the actor's task, so before anyone
+    /// else can reach the actor. It doesn't wait, not even for room: the queue is
+    /// new then, and empty. What it returns is init's result, to wait
     /// for or not, without a time limit. An init that fails ends the actor.
     pub(crate) fn init(
         &self,
         actor_id: TheaterId,
         init_state: Vec<u8>,
     ) -> Result<impl Future<Output = Result<Value, ActorError>> + Send + 'static, ActorError> {
-        let started = Instant::now();
         let (response_tx, answer) = oneshot::channel();
         self.operation_tx
             .try_send(ActorOperation::CallFunctionPack {
@@ -112,6 +111,7 @@ impl ActorHandle {
                 }
             })?;
         Ok(async move {
+            let started = Instant::now();
             let init = call_answer(answer);
             tokio::pin!(init);
 

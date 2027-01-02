@@ -155,9 +155,10 @@ pub enum TheaterCommand {
     /// # Spawn a new actor
     ///
     /// The one way to start an actor. In one turn of its command loop the
-    /// runtime sets the actor up, puts the call of its `theater:simple/actor.init`
-    /// on its queue, and only then registers it and tells spawn subscribers: so
-    /// init comes before any other call, whoever makes it.
+    /// runtime puts the call of `theater:simple/actor.init` on the new actor's
+    /// queue, sets the actor up, and only then registers it and tells spawn
+    /// subscribers: so init comes before any other call, whoever makes it, the
+    /// actor's own handlers too.
     ///
     /// An actor whose manifest has a `replay` handler gets the recorded init, not
     /// `init_state`, and the handler replays the calls after it. One that exports
